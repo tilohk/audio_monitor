@@ -75,6 +75,8 @@ private enum Palette {
     static let specLow = SIMD4<Float>(0.13, 0.38, 0.85, 0.85)
     static let specHigh = SIMD4<Float>(0.50, 0.88, 1.00, 1.00)
     static let loudness = SIMD4<Float>(0.30, 0.82, 0.86, 1)
+    static let goniometer = SIMD3<Float>(0.45, 0.95, 0.70)
+    static let panel = SIMD4<Float>(1, 1, 1, 0.03)
 }
 
 final class Renderer: NSObject, MTKViewDelegate {
@@ -85,6 +87,10 @@ final class Renderer: NSObject, MTKViewDelegate {
     var showLoudness = true
     /// dB numbers next to the level meters.
     var showMeterScale = true
+    var showGoniometer = true
+    var showCorrelation = true
+    /// Scales the goniometer so quiet material still fills the display.
+    var goniometerAutoGain = true
     /// LUFS target for coloring and the target tick; nil = off.
     var loudnessTarget: Double? = -14
     /// Called when everything has decayed to silence for a moment → caller can pause the view.
@@ -109,7 +115,10 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
     private let atlas: GlyphAtlas
-    private let maxQuads = 4096
+    private let maxQuads = 8192
+    /// Latest samples drawn as goniometer dots (~32 ms at 48 kHz), oldest faintest.
+    private let goniometerPoints = 1536
+    private var goniometerGain: Float = 1
     private var buffers: [MTLBuffer]
     private var bufferIndex = 0
     private let inFlight = DispatchSemaphore(value: 3)
@@ -144,7 +153,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             return nil
         }
         buffers = (0..<3).compactMap { _ in
-            device.makeBuffer(length: MemoryLayout<Quad>.stride * 4096, options: .storageModeShared)
+            device.makeBuffer(length: MemoryLayout<Quad>.stride * 8192, options: .storageModeShared)
         }
         let sample: StaticString = "-00.0"
         let valueWidth = sample.withUTF8Buffer { atlas.width($0, height: atlas.cellHeight) }
@@ -169,14 +178,20 @@ final class Renderer: NSObject, MTKViewDelegate {
         let showS = showSpectrum, showM = showMeters, showL = showLoudness
         let pad = 4 * s
 
-        // MARK: Layout. The "flex" area goes to the spectrum, else the meters, else the loudness bar.
+        // MARK: Layout. The "flex" area goes to the spectrum, else the meters, else the loudness bar,
+        // else the stereo section (goniometer + correlation).
         var spec: SIMD4<Float>?
         var meter: (SIMD4<Float>, Bool)?   // rect, level along x
         var loudText: SIMD4<Float>?
         var loudBar: (SIMD4<Float>, Bool)?
+        var gonio: SIMD4<Float>?
+        var corr: SIMD4<Float>?
         var rows = 0
         var rowH: Float = 0
         let loudBarIsFlex = showL && !showS && !showM
+        let showStereo = showGoniometer || showCorrelation
+        let stereoIsFlex = showStereo && !showS && !showM && !showL
+        let corrH = 5 * s
 
         if horizontal {
             let inner = H - 2 * pad
@@ -197,6 +212,19 @@ final class Renderer: NSObject, MTKViewDelegate {
                 loudText = SIMD4(right - textW, pad + (inner - rowH * Float(rows)) / 2, textW, rowH * Float(rows))
                 right -= textW + pad
                 if loudBarIsFlex { loudBar = (SIMD4(pad, pad, right - pad, inner), true) }
+            }
+            if showStereo && !stereoIsFlex {
+                if showGoniometer {
+                    let corrSpace = showCorrelation ? corrH + 3 * s : 0
+                    let side = inner - corrSpace
+                    gonio = SIMD4(right - side, pad + corrSpace, side, side)
+                    if showCorrelation { corr = SIMD4(right - side, pad, side, corrH) }
+                    right -= side + pad
+                } else {
+                    let cw = 64 * s
+                    corr = SIMD4(right - cw, pad + (inner - corrH) / 2, cw, corrH)
+                    right -= cw + pad
+                }
             }
             let flex = SIMD4(pad, pad, right - pad, inner)
             if showS { spec = flex } else if showM { meter = (flex, true) }
@@ -219,8 +247,27 @@ final class Renderer: NSObject, MTKViewDelegate {
                 bottom += rowH * 3 + pad
                 if loudBarIsFlex { loudBar = (SIMD4(pad, bottom, inner, H - pad - bottom), false) }
             }
+            if showStereo && !stereoIsFlex {
+                if showCorrelation {
+                    corr = SIMD4(pad, bottom, inner, corrH)
+                    bottom += corrH + 3 * s
+                }
+                if showGoniometer {
+                    gonio = SIMD4(pad, bottom, inner, inner)
+                    bottom += inner + pad
+                }
+            }
             let flex = SIMD4(pad, bottom, inner, H - pad - bottom)
             if showS { spec = flex } else if showM { meter = (flex, false) }
+        }
+        if stereoIsFlex { // only the stereo section is visible: largest square, correlation below it
+            let area = SIMD4(pad, pad, W - 2 * pad, H - 2 * pad)
+            let corrSpace = showCorrelation ? corrH + 3 * s : 0
+            let side = showGoniometer ? min(area.z, area.w - corrSpace) : min(area.z, 160 * s)
+            let x = area.x + (area.z - side) / 2
+            let y = area.y + (area.w - side - corrSpace) / 2
+            if showGoniometer { gonio = SIMD4(x, y + corrSpace, side, side) }
+            if showCorrelation { corr = SIMD4(x, showGoniometer ? y : area.y + (area.w - corrH) / 2, side, corrH) }
         }
 
         let bandCount = spec.map { max(8, Int((horizontal ? $0.z : $0.w) / (3 * s))) } ?? 0
@@ -235,6 +282,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         if let (r, alongX) = meter { drawMeters(&w, r, levelAlongX: alongX, s: s) }
         if let (r, alongX) = loudBar { drawLoudnessBar(&w, r, alongX: alongX, s: s) }
         if let loudText { drawLoudnessText(&w, loudText, rows: rows, rowHeight: rowH) }
+        if let gonio, gonio.z >= 16 * s { drawGoniometer(&w, gonio, s: s, dt: dt) }
+        if let corr { drawCorrelation(&w, corr, s: s) }
 
         // Grab the drawable as late as possible (lower latency, shorter hold time).
         guard let rpd = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
@@ -400,6 +449,75 @@ final class Renderer: NSObject, MTKViewDelegate {
             if horizontal { drawText(&w, text, x: r.x + p + 2 * s, y: r.y + s, height: labelH, color: Palette.label) }
             else { drawText(&w, text, x: r.x + 2 * s, y: r.y + p + s, height: labelH, color: Palette.label) }
         }
+    }
+
+    // MARK: Stereo
+
+    /// Vectorscope: side (R-L) on x, mid (L+R) on y. Mono = vertical line, out of phase = horizontal.
+    private func drawGoniometer(_ w: inout QuadWriter, _ r: SIMD4<Float>, s: Float, dt: Float) {
+        let side = r.z, half = side / 2
+        let cx = r.x + half, cy = r.y + half
+        let hair = max(1, 0.5 * s)
+        w.add(r.x, r.y, side, side, Palette.panel)
+        w.add(cx - hair / 2, r.y, hair, side, Palette.grid) // M axis
+        w.add(r.x, cy - hair / 2, side, hair, Palette.grid) // S axis
+        let dot = max(1, s)
+        for i in 1...10 { // dotted L / R axes (45°)
+            let t = Float(i) / 10 * half
+            w.add(cx - t - dot / 2, cy + t - dot / 2, dot, dot, Palette.gridStrong)
+            w.add(cx + t - dot / 2, cy + t - dot / 2, dot, dot, Palette.gridStrong)
+        }
+
+        let n = goniometerPoints
+        let g = goniometerGain * half
+        let size = max(1.5 * s, side / 160)
+        var peak: Float = 0
+        var i = 0
+        analyzer.ring.withLatest(frames: n) { p, count in
+            for k in 0..<count {
+                let l = p[2 &* k], rr = p[2 &* k &+ 1]
+                let x = (rr - l) * 0.5, y = (l + rr) * 0.5
+                peak = max(peak, max(abs(x), abs(y)))
+                let px = min(max(x * g, -half), half), py = min(max(y * g, -half), half)
+                let c = Palette.goniometer
+                w.add(cx + px - size / 2, cy + py - size / 2, size, size,
+                      SIMD4(c.x, c.y, c.z, 0.12 + 0.55 * Float(i) / Float(n)))
+                i &+= 1
+            }
+        }
+
+        // Auto gain: shrink fast when the signal gets louder, grow slowly. +24 dB max, hold in silence.
+        if goniometerAutoGain {
+            if peak > 1e-4 {
+                let target = min(16, max(1, 0.85 / peak))
+                let rate: Float = target < goniometerGain ? 12 : 1.5
+                goniometerGain += (target - goniometerGain) * min(1, dt * rate)
+            }
+        } else {
+            goniometerGain = 1
+        }
+
+        if side >= 40 * s {
+            let h = 10 * s
+            drawText(&w, "L", x: r.x + 3 * s, y: r.y + side - h - s, height: h, color: Palette.label)
+            let rw: StaticString = "R"
+            let tw = rw.withUTF8Buffer { atlas.width($0, height: h) }
+            drawText(&w, rw, x: r.x + side - tw - 3 * s, y: r.y + side - h - s, height: h, color: Palette.label)
+        }
+    }
+
+    /// Correlation bar from -1 (left) to +1 (right), filled from the center.
+    private func drawCorrelation(_ w: inout QuadWriter, _ r: SIMD4<Float>, s: Float) {
+        let c = analyzer.correlation
+        let mid = r.x + r.z / 2
+        let pos = r.x + (c + 1) / 2 * r.z
+        let color = c < 0 ? Palette.red : c < 0.3 ? Palette.yellow : Palette.green
+        w.add(r.x, r.y, r.z, r.w, Palette.track)
+        var faded = color; faded.w = 0.45
+        w.add(min(mid, pos), r.y, abs(pos - mid), r.w, faded)
+        let marker = 2 * s
+        w.add(min(max(pos - marker / 2, r.x), r.x + r.z - marker), r.y - s, marker, r.w + 2 * s, color)
+        w.add(mid - max(1, 0.5 * s) / 2, r.y - s, max(1, 0.5 * s), r.w + 2 * s, SIMD4(1, 1, 1, 0.5))
     }
 
     // MARK: Meters

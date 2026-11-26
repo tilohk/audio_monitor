@@ -37,7 +37,25 @@ enum SelfTest {
             expect("\(tag) I abs gate", abs.integrated, -36)
         }
 
-        print(failures == 0 ? "All loudness tests passed." : "\(failures) loudness test(s) FAILED.")
+        // Stereo correlation: mono → +1, polarity-inverted → -1, independent noise → ~0.
+        let cases: [(String, (Int) -> (Float, Float), Double, Double)] = [
+            ("mono", { i in let v = Float(sin(Double(i) * 0.05)); return (v, v) }, 1, 0.02),
+            ("inverted", { i in let v = Float(sin(Double(i) * 0.05)); return (v, -v) }, -1, 0.02),
+            ("uncorrelated", { _ in (Float.random(in: -0.5...0.5), Float.random(in: -0.5...0.5)) }, 0, 0.1),
+        ]
+        for (name, gen, target, tol) in cases {
+            let ring = RingBuffer()
+            let analyzer = Analyzer(ring: ring)
+            var buf = [Float](repeating: 0, count: 512)
+            for block in 0..<200 { // ~2 s at 48 kHz in 256-frame blocks
+                for k in 0..<256 { let (l, r) = gen(block * 256 + k); buf[2 * k] = l; buf[2 * k + 1] = r }
+                buf.withUnsafeBufferPointer { ring.write(StereoInput(left: $0.baseAddress!, right: $0.baseAddress! + 1, stride: 2, frames: 256)) }
+                analyzer.update(dt: 1.0 / 60, now: Double(block) / 187.5, bandCount: 0)
+            }
+            expect("correlation \(name)", Double(analyzer.correlation), target, tolerance: tol)
+        }
+
+        print(failures == 0 ? "All tests passed." : "\(failures) test(s) FAILED.")
         return failures == 0 ? 0 : 1
     }
 

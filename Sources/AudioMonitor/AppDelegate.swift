@@ -72,6 +72,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         renderer.showSpectrum = flag("showSpectrum")
         renderer.showLoudness = flag("showLoudness")
         renderer.showMeterScale = flag("showMeterScale")
+        renderer.showGoniometer = flag("showGoniometer")
+        renderer.showCorrelation = flag("showCorrelation")
+        renderer.goniometerAutoGain = flag("goniometerAutoGain")
         renderer.loudnessTarget = loudnessTarget == 0 ? nil : loudnessTarget
         meterView.onDoubleClick = { [weak self] in self?.loudness.resetIntegrated() }
         renderer.onIdle = { [weak self] in self?.enterIdle() }
@@ -111,10 +114,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let handle = FileHandle(forWritingAtPath: path)
             Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                 guard let self else { return }
-                let line = String(format: "status=%@ frames=%ld peak=%.4f rmsL=%.1f M=%.1f S=%.1f I=%.1f paused=%d\n",
+                let line = String(format: "status=%@ frames=%ld peak=%.4f rmsL=%.1f M=%.1f S=%.1f I=%.1f corr=%.2f paused=%d\n",
                                   self.capture.status, self.ring.framesWritten, self.ring.currentPeak(),
                                   self.analyzer.rms.x, self.loudness.momentary, self.loudness.shortTerm,
-                                  self.loudness.integrated, self.meterView.isPaused ? 1 : 0)
+                                  self.loudness.integrated, self.analyzer.correlation, self.meterView.isPaused ? 1 : 0)
                 handle?.write(line.data(using: .utf8)!)
             }
         }
@@ -197,7 +200,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item("Level Meters", #selector(toggleSection(_:)), "showMeters", checked: renderer.showMeters))
         menu.addItem(item("Spectrum", #selector(toggleSection(_:)), "showSpectrum", checked: renderer.showSpectrum))
         menu.addItem(item("Loudness (LUFS)", #selector(toggleSection(_:)), "showLoudness", checked: renderer.showLoudness))
+        menu.addItem(item("Goniometer", #selector(toggleSection(_:)), "showGoniometer", checked: renderer.showGoniometer))
+        menu.addItem(item("Correlation", #selector(toggleSection(_:)), "showCorrelation", checked: renderer.showCorrelation))
+        menu.addItem(.separator())
         menu.addItem(item("Meter dB Scale", #selector(toggleMeterScale(_:)), nil, checked: renderer.showMeterScale))
+        menu.addItem(item("Goniometer Auto Gain", #selector(toggleAutoGain(_:)), nil, checked: renderer.goniometerAutoGain))
         menu.addItem(.separator())
 
         let targetMenu = NSMenu()
@@ -266,24 +273,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleSection(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String else { return }
         var meters = renderer.showMeters, spectrum = renderer.showSpectrum, loud = renderer.showLoudness
+        var gonio = renderer.showGoniometer, corr = renderer.showCorrelation
         switch key {
         case "showMeters": meters.toggle()
         case "showSpectrum": spectrum.toggle()
+        case "showGoniometer": gonio.toggle()
+        case "showCorrelation": corr.toggle()
         default: loud.toggle()
         }
-        guard meters || spectrum || loud else { return } // keep at least one section
+        guard meters || spectrum || loud || gonio || corr else { return } // keep at least one section
         renderer.showMeters = meters
         renderer.showSpectrum = spectrum
         renderer.showLoudness = loud
+        renderer.showGoniometer = gonio
+        renderer.showCorrelation = corr
         defaults.set(meters, forKey: "showMeters")
         defaults.set(spectrum, forKey: "showSpectrum")
         defaults.set(loud, forKey: "showLoudness")
+        defaults.set(gonio, forKey: "showGoniometer")
+        defaults.set(corr, forKey: "showCorrelation")
         exitIdle()
     }
 
     @objc private func toggleMeterScale(_ sender: NSMenuItem) {
         renderer.showMeterScale.toggle()
         defaults.set(renderer.showMeterScale, forKey: "showMeterScale")
+        exitIdle()
+    }
+
+    @objc private func toggleAutoGain(_ sender: NSMenuItem) {
+        renderer.goniometerAutoGain.toggle()
+        defaults.set(renderer.goniometerAutoGain, forKey: "goniometerAutoGain")
         exitIdle()
     }
 

@@ -13,6 +13,8 @@ final class Analyzer {
     private(set) var hold = SIMD2<Float>(repeating: floorDb)   // peak hold marker
     private(set) var rms = SIMD2<Float>(repeating: floorDb)    // 300 ms RMS
     private(set) var clipped = false
+    /// Stereo phase correlation over the RMS window, smoothed: +1 mono, 0 uncorrelated, -1 out of phase.
+    private(set) var correlation: Float = 0
     private var holdTime = SIMD2<Double>(repeating: 0)
     private var clipUntil: Double = 0
 
@@ -102,16 +104,21 @@ final class Analyzer {
         }
 
         let frames = Int(sampleRate * rmsWindowSeconds)
-        var sumL: Float = 0, sumR: Float = 0, count = 0
+        var sumL: Float = 0, sumR: Float = 0, sumLR: Float = 0, count = 0
         ring.withLatest(frames: frames) { p, n in
-            var a: Float = 0, b: Float = 0
+            var a: Float = 0, b: Float = 0, c: Float = 0
             vDSP_svesq(p, 2, &a, vDSP_Length(n))
             vDSP_svesq(p + 1, 2, &b, vDSP_Length(n))
-            sumL += a; sumR += b; count += n
+            vDSP_dotpr(p, 2, p + 1, 2, &c, vDSP_Length(n))
+            sumL += a; sumR += b; sumLR += c; count += n
         }
         if count > 0 {
             rms = SIMD2(db(sqrtf(sumL / Float(count))), db(sqrtf(sumR / Float(count))))
         }
+        // Below ~-80 dBFS the correlation is meaningless: drift back to neutral instead of jumping.
+        let energy = sumL * sumR
+        let target: Float = energy > Float(count * count) * 1e-16 ? min(1, max(-1, sumLR / sqrtf(energy))) : 0
+        correlation += (target - correlation) * min(1, dt * 10)
     }
 
     // MARK: Spectrum
