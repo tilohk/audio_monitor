@@ -71,6 +71,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         renderer.showMeters = flag("showMeters")
         renderer.showSpectrum = flag("showSpectrum")
         renderer.showLoudness = flag("showLoudness")
+        renderer.showMeterScale = flag("showMeterScale")
         renderer.loudnessTarget = loudnessTarget == 0 ? nil : loudnessTarget
         meterView.onDoubleClick = { [weak self] in self?.loudness.resetIntegrated() }
         renderer.onIdle = { [weak self] in self?.enterIdle() }
@@ -196,6 +197,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item("Level Meters", #selector(toggleSection(_:)), "showMeters", checked: renderer.showMeters))
         menu.addItem(item("Spectrum", #selector(toggleSection(_:)), "showSpectrum", checked: renderer.showSpectrum))
         menu.addItem(item("Loudness (LUFS)", #selector(toggleSection(_:)), "showLoudness", checked: renderer.showLoudness))
+        menu.addItem(item("Meter dB Scale", #selector(toggleMeterScale(_:)), nil, checked: renderer.showMeterScale))
         menu.addItem(.separator())
 
         let targetMenu = NSMenu()
@@ -276,6 +278,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         defaults.set(meters, forKey: "showMeters")
         defaults.set(spectrum, forKey: "showSpectrum")
         defaults.set(loud, forKey: "showLoudness")
+        exitIdle()
+    }
+
+    @objc private func toggleMeterScale(_ sender: NSMenuItem) {
+        renderer.showMeterScale.toggle()
+        defaults.set(renderer.showMeterScale, forKey: "showMeterScale")
         exitIdle()
     }
 

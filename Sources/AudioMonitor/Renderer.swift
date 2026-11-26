@@ -83,6 +83,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     var showMeters = true
     var showSpectrum = true
     var showLoudness = true
+    /// dB numbers next to the level meters.
+    var showMeterScale = true
     /// LUFS target for coloring and the target tick; nil = off.
     var loudnessTarget: Double? = -14
     /// Called when everything has decayed to silence for a moment → caller can pause the view.
@@ -99,6 +101,10 @@ final class Renderer: NSObject, MTKViewDelegate {
                                                            (1000, true), (2000, false), (5000, false), (10000, true)]
     private static let frequencyLabels: [(Float, StaticString)] = [(100, "100"), (1000, "1k"), (10000, "10k")]
     private static let meterGridDb: [Float] = [-6, -12, -18, -24, -36, -48]
+    /// Meter scale labels in priority order; a label is skipped if it would collide with one already placed.
+    private static let meterLabels: [(Float, StaticString)] = [(0, "0"), (-6, "6"), (-12, "12"), (-24, "24"),
+                                                               (-48, "48"), (-18, "18"), (-36, "36"), (-3, "3"), (-9, "9")]
+    private var placedLabels = [Float](repeating: 0, count: 16)
 
     private let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
@@ -176,8 +182,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             let inner = H - 2 * pad
             var right = W - pad
             if showM && showS {
-                meter = (SIMD4(right - 26 * s, pad, 26 * s, inner), false)
-                right -= 26 * s + pad
+                let mw = 26 * s + (showMeterScale ? meterScaleColumnWidth(s) : 0)
+                meter = (SIMD4(right - mw, pad, mw, inner), false)
+                right -= mw + pad
             }
             if showL {
                 rows = inner >= 30 * s ? 3 : inner >= 19 * s ? 2 : 1
@@ -397,7 +404,31 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     // MARK: Meters
 
-    private func drawMeters(_ w: inout QuadWriter, _ r: SIMD4<Float>, levelAlongX: Bool, s: Float) {
+    private func meterScaleColumnWidth(_ s: Float) -> Float {
+        let widest: StaticString = "48"
+        return widest.withUTF8Buffer { atlas.width($0, height: 11 * s) } + 3 * s
+    }
+
+    private func drawMeters(_ w: inout QuadWriter, _ full: SIMD4<Float>, levelAlongX: Bool, s: Float) {
+        // Carve out room for the dB scale: a column left of vertical bars, a row below horizontal ones.
+        var r = full
+        var scaleArea: SIMD4<Float>?
+        let labelH = 11 * s
+        if showMeterScale {
+            if levelAlongX {
+                if r.w >= labelH + 10 * s {
+                    scaleArea = SIMD4(r.x, r.y, r.z, labelH)
+                    r.y += labelH; r.w -= labelH
+                }
+            } else {
+                let colW = meterScaleColumnWidth(s)
+                if r.z >= colW + 10 * s {
+                    scaleArea = SIMD4(r.x, r.y, colW, r.w)
+                    r.x += colW; r.z -= colW
+                }
+            }
+        }
+
         // Work in meter-local coordinates: a = along the level axis, b = across.
         let length = levelAlongX ? r.z : r.w
         let across = levelAlongX ? r.w : r.z
@@ -432,6 +463,29 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         for db in Self.meterGridDb {
             rect(level(db), 0, max(1, s * 0.5), across, Palette.grid)
+        }
+
+        guard let area = scaleArea else { return }
+        // Digits fill ~52 % of the glyph cell height and sit roughly centered in it.
+        let digitH = labelH * 0.52
+        var placed = 0
+        for (db, text) in Self.meterLabels {
+            let pos = level(db)
+            text.withUTF8Buffer { buf in
+                let tw = atlas.width(buf, height: labelH)
+                let minSpacing = levelAlongX ? tw + 4 * s : digitH + 3 * s
+                for i in 0..<placed where abs(placedLabels[i] - pos) < minSpacing { return }
+                guard placed < placedLabels.count else { return }
+                placedLabels[placed] = pos
+                placed += 1
+                if levelAlongX {
+                    let x = min(max(r.x + pos - tw / 2, r.x), r.x + r.z - tw)
+                    drawText(&w, buf, x: x, y: area.y, height: labelH, color: Palette.label)
+                } else {
+                    let y = min(max(r.y + pos - labelH * 0.5, r.y - labelH * 0.2), r.y + r.w - labelH * 0.78)
+                    drawText(&w, buf, x: area.x + area.z - 2 * s - tw, y: y, height: labelH, color: Palette.label)
+                }
+            }
         }
     }
 }
