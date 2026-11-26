@@ -4,7 +4,7 @@ import Foundation
 /// Runs once per display frame on the render thread. All buffers are preallocated.
 final class Analyzer {
     let ring: RingBuffer
-    var sampleRate: Double = 48_000 { didSet { mappedBandCount = -1 } }
+    var sampleRate: Double = 48_000 { didSet { spectrumMap.invalidate(); spectrogramMap.invalidate() } }
 
     static let floorDb: Float = -120
 
@@ -34,13 +34,21 @@ final class Analyzer {
     private var powerRef: Float
 
     static let maxBands = 2048
-    let bands: UnsafeMutablePointer<Float> // displayed dB per band
+    let bands: UnsafeMutablePointer<Float> // displayed dB per band (spectrum, smoothed)
     private(set) var bandCount = 0
-    private var mappedBandCount = -1
-    private var bandLo = [Int](), bandHi = [Int](), bandFrac = [Float](), bandNarrow = [Bool](), bandTilt = [Float]()
+    private var spectrumMap = BandMap()
 
-    var slopeDbPerOctave: Float = 4.5 { didSet { mappedBandCount = -1 } }
+    var slopeDbPerOctave: Float = 4.5 { didSet { spectrumMap.invalidate(); spectrogramMap.invalidate() } }
     var spectrumReleaseDbPerSec: Float = 50
+
+    // MARK: Spectrogram state
+    static let maxSpectrogramRows = 1024
+    /// Latest spectrogram column, one byte per row (low → high frequency), 0…255 over the dB range.
+    let spectrogramColumn: UnsafeMutablePointer<UInt8>
+    private(set) var spectrogramRows = 0
+    private var spectrogramMap = BandMap()
+    var spectrogramMinDb: Float = -90
+    var spectrogramMaxDb: Float = 0
 
     private(set) var isSilent = true
 
@@ -55,6 +63,8 @@ final class Analyzer {
         power = .allocate(capacity: n / 2)
         bands = .allocate(capacity: Self.maxBands)
         bands.initialize(repeating: Self.floorDb, count: Self.maxBands)
+        spectrogramColumn = .allocate(capacity: Self.maxSpectrogramRows)
+        spectrogramColumn.initialize(repeating: 0, count: Self.maxSpectrogramRows)
         mono.initialize(repeating: 0, count: n)
 
         // Hann window, with the 0.5 of the (L+R)/2 mono downmix folded in.
@@ -68,19 +78,23 @@ final class Analyzer {
     deinit {
         vDSP_destroy_fftsetup(setup)
         [window, mono, re, im, power, bands].forEach { $0.deallocate() }
+        spectrogramColumn.deallocate()
     }
 
     @inline(__always) private func db(_ x: Float) -> Float {
         x > 1e-6 ? 20 * log10f(x) : Self.floorDb
     }
 
-    func update(dt: Float, now: Double, bandCount wanted: Int) {
+    /// `bandCount`: spectrum bars to compute (0 = spectrum hidden).
+    /// `spectrogramRows`: rows of the spectrogram column to compute (0 = spectrogram hidden).
+    func update(dt: Float, now: Double, bandCount wanted: Int, spectrogramRows rows: Int = 0) {
         updateMeters(dt: dt, now: now)
+        bandCount = min(wanted, Self.maxBands)
+        spectrogramRows = min(rows, Self.maxSpectrogramRows)
         var bandsMax = Self.floorDb
-        if wanted > 0 {
-            bandsMax = updateSpectrum(dt: dt, count: min(wanted, Self.maxBands))
-        } else {
-            bandCount = 0
+        if (bandCount > 0 || spectrogramRows > 0) && computePowerSpectrum() {
+            if bandCount > 0 { bandsMax = updateSpectrum(dt: dt) }
+            if spectrogramRows > 0 { updateSpectrogramColumn() }
         }
         isSilent = max(peak.x, peak.y) < -100 && max(hold.x, hold.y) < -100 && bandsMax < -100
     }
@@ -123,47 +137,16 @@ final class Analyzer {
 
     // MARK: Spectrum
 
-    private func rebuildBandMap(count: Int) {
-        let half = fftSize / 2
-        let binHz = Float(sampleRate) / Float(fftSize)
-        bandLo = .init(repeating: 1, count: count)
-        bandHi = .init(repeating: 1, count: count)
-        bandFrac = .init(repeating: 0, count: count)
-        bandNarrow = .init(repeating: false, count: count)
-        bandTilt = .init(repeating: 0, count: count)
-        for i in 0..<count {
-            let f0 = 20 * powf(1000, Float(i) / Float(count))
-            let f1 = 20 * powf(1000, Float(i + 1) / Float(count))
-            let fc = sqrtf(f0 * f1)
-            let b0 = f0 / binHz, b1 = f1 / binHz
-            if b1 - b0 < 1 { // narrower than one FFT bin: interpolate
-                let c = min(max(fc / binHz, 1), Float(half - 2))
-                bandNarrow[i] = true
-                bandLo[i] = Int(c)
-                bandFrac[i] = c - Float(Int(c))
-            } else { // wider: take the loudest bin
-                let lo = min(max(1, Int(ceilf(b0))), half - 1)
-                bandLo[i] = lo
-                bandHi[i] = min(half - 1, max(lo, Int(floorf(b1))))
-            }
-            bandTilt[i] = slopeDbPerOctave * log2f(fc / 1000)
-        }
-        bands.update(repeating: Self.floorDb, count: count)
-        mappedBandCount = count
-    }
-
-    private func updateSpectrum(dt: Float, count: Int) -> Float {
+    /// One FFT of the latest 4096 frames → `power` (dB per bin). False until enough audio exists.
+    private func computePowerSpectrum() -> Bool {
         let n = fftSize
-        if count != mappedBandCount { rebuildBandMap(count: count) }
-        bandCount = count
-
         // Latest n frames → mono (L+R); window applies the 0.5.
         var offset = 0
         ring.withLatest(frames: n) { p, cnt in
             vDSP_vadd(p, 2, p + 1, 2, mono + offset, 1, vDSP_Length(cnt))
             offset += cnt
         }
-        guard offset == n else { return Self.floorDb } // not enough audio yet
+        guard offset == n else { return false }
         vDSP_vmul(mono, 1, window, 1, mono, 1, vDSP_Length(n))
 
         var split = DSPSplitComplex(realp: re, imagp: im)
@@ -176,25 +159,87 @@ final class Analyzer {
         var eps: Float = 1e-20
         vDSP_vsadd(power, 1, &eps, power, 1, vDSP_Length(n / 2))
         vDSP_vdbcon(power, 1, &powerRef, power, 1, vDSP_Length(n / 2), 0)
+        return true
+    }
 
+    private func updateSpectrum(dt: Float) -> Float {
+        let count = bandCount
+        if spectrumMap.count != count {
+            spectrumMap.build(count: count, sampleRate: sampleRate, fftSize: fftSize, slope: slopeDbPerOctave)
+            bands.update(repeating: Self.floorDb, count: count)
+        }
         let attack = min(1, dt * 60)
         let release = spectrumReleaseDbPerSec * dt
         var maxDb = Self.floorDb
         for i in 0..<count {
-            var v: Float
-            let lo = bandLo[i]
-            if bandNarrow[i] {
-                v = power[lo] + (power[lo + 1] - power[lo]) * bandFrac[i]
-            } else {
-                v = 0
-                vDSP_maxv(power + lo, 1, &v, vDSP_Length(bandHi[i] - lo + 1))
-            }
-            v += bandTilt[i]
+            let v = spectrumMap.value(i, power)
             let d = bands[i]
             let out = v > d ? d + (v - d) * attack : max(v, d - release)
             bands[i] = max(out, Self.floorDb)
             maxDb = max(maxDb, out)
         }
         return maxDb
+    }
+
+    /// Unsmoothed: the spectrogram's own time axis does the "smoothing".
+    private func updateSpectrogramColumn() {
+        let rows = spectrogramRows
+        if spectrogramMap.count != rows {
+            spectrogramMap.build(count: rows, sampleRate: sampleRate, fftSize: fftSize, slope: slopeDbPerOctave)
+        }
+        let scale = 255 / (spectrogramMaxDb - spectrogramMinDb)
+        for i in 0..<rows {
+            let v = (spectrogramMap.value(i, power) - spectrogramMinDb) * scale
+            spectrogramColumn[i] = UInt8(min(255, max(0, v)))
+        }
+    }
+}
+
+/// Maps FFT bins to log-spaced bands from 20 Hz to 20 kHz (with spectral tilt).
+private struct BandMap {
+    private(set) var count = -1
+    private var lo = [Int](), hi = [Int](), frac = [Float](), narrow = [Bool](), tilt = [Float]()
+
+    mutating func invalidate() { count = -1 }
+
+    mutating func build(count: Int, sampleRate: Double, fftSize: Int, slope: Float) {
+        let half = fftSize / 2
+        let binHz = Float(sampleRate) / Float(fftSize)
+        lo = .init(repeating: 1, count: count)
+        hi = .init(repeating: 1, count: count)
+        frac = .init(repeating: 0, count: count)
+        narrow = .init(repeating: false, count: count)
+        tilt = .init(repeating: 0, count: count)
+        for i in 0..<count {
+            let f0 = 20 * powf(1000, Float(i) / Float(count))
+            let f1 = 20 * powf(1000, Float(i + 1) / Float(count))
+            let fc = sqrtf(f0 * f1)
+            let b0 = f0 / binHz, b1 = f1 / binHz
+            if b1 - b0 < 1 { // narrower than one FFT bin: interpolate
+                let c = min(max(fc / binHz, 1), Float(half - 2))
+                narrow[i] = true
+                lo[i] = Int(c)
+                frac[i] = c - Float(Int(c))
+            } else { // wider: take the loudest bin
+                let l = min(max(1, Int(ceilf(b0))), half - 1)
+                lo[i] = l
+                hi[i] = min(half - 1, max(l, Int(floorf(b1))))
+            }
+            tilt[i] = slope * log2f(fc / 1000)
+        }
+        self.count = count
+    }
+
+    @inline(__always)
+    func value(_ i: Int, _ power: UnsafeMutablePointer<Float>) -> Float {
+        let l = lo[i]
+        var v: Float
+        if narrow[i] {
+            v = power[l] + (power[l + 1] - power[l]) * frac[i]
+        } else {
+            v = 0
+            vDSP_maxv(power + l, 1, &v, vDSP_Length(hi[i] - l + 1))
+        }
+        return v + tilt[i]
     }
 }

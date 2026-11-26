@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import MetalKit
 
 enum DockEdge: String, CaseIterable {
@@ -73,6 +74,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         renderer.showLoudness = flag("showLoudness")
         renderer.showMeterScale = flag("showMeterScale")
         renderer.showGoniometer = flag("showGoniometer")
+        renderer.showSpectrogram = flag("showSpectrogram", default: false)
+        renderer.spectrogramSeconds = Float(defaults.object(forKey: "spectrogramSeconds") == nil ? 10 : defaults.double(forKey: "spectrogramSeconds"))
         renderer.showCorrelation = flag("showCorrelation")
         renderer.goniometerAutoGain = flag("goniometerAutoGain")
         renderer.loudnessTarget = loudnessTarget == 0 ? nil : loudnessTarget
@@ -106,7 +109,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.analyzer.sampleRate = self.capture.sampleRate
             self.exitIdle()
         }
-        capture.start()
+        // AM_TESTSIGNAL=1 → synthetic stereo signal instead of a process tap (for development).
+        if ProcessInfo.processInfo.environment["AM_TESTSIGNAL"] != nil {
+            startTestSignal()
+        } else {
+            capture.start()
+        }
+        // AM_SNAPSHOT=/dir → after 4 s, render a few layouts offscreen to PNG files in /dir.
+        if let dir = ProcessInfo.processInfo.environment["AM_SNAPSHOT"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.writeSnapshots(to: dir) }
+        }
 
         // AM_DEBUG=/path/to/file.log → one status line per second.
         if let path = ProcessInfo.processInfo.environment["AM_DEBUG"] {
@@ -123,6 +135,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         panel.orderFrontRegardless()
+    }
+
+    // MARK: Development helpers
+
+    private var testSignalTimer: DispatchSourceTimer?
+
+    /// Log sine sweep 40 Hz → 12 kHz (6 s) plus a bass note and noise; R is slightly delayed
+    /// with its own noise, so the stereo displays show something realistic. 48 kHz, 240-frame blocks.
+    private func startTestSignal() {
+        let ring = ring, loudness = loudness
+        loudness.configure(sampleRate: 48_000)
+        analyzer.sampleRate = 48_000
+        let frames = 240
+        let buffer = UnsafeMutablePointer<Float>.allocate(capacity: frames * 2)
+        var n = 0
+        var phase = 0.0, bassPhase = 0.0
+        var history = [Float](repeating: 0, count: 64)
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "testsignal", qos: .userInteractive))
+        timer.schedule(deadline: .now(), repeating: .microseconds(5_000))
+        timer.setEventHandler {
+            for i in 0..<frames {
+                let t = Double(n % (6 * 48_000)) / 48_000
+                let freq = 40 * pow(300, t / 6)
+                phase += 2 * .pi * freq / 48_000
+                bassPhase += 2 * .pi * 55 / 48_000
+                let mid = Float(0.25 * sin(phase) + 0.2 * sin(bassPhase))
+                history[n & 63] = mid
+                let delayed = history[(n - 12) & 63]
+                buffer[2 * i] = mid + Float.random(in: -0.04...0.04)
+                buffer[2 * i + 1] = delayed + Float.random(in: -0.04...0.04)
+                n += 1
+            }
+            let input = StereoInput(left: buffer, right: buffer + 1, stride: 2, frames: frames)
+            ring.write(input)
+            loudness.process(input)
+        }
+        timer.resume()
+        testSignalTimer = timer
+    }
+
+    private func writeSnapshots(to dir: String) {
+        let saved = (renderer.showMeters, renderer.showSpectrum, renderer.showSpectrogram, renderer.showLoudness,
+                     renderer.showGoniometer, renderer.showCorrelation)
+        func set(_ m: Bool, _ sp: Bool, _ sg: Bool, _ l: Bool, _ g: Bool, _ c: Bool) {
+            renderer.showMeters = m; renderer.showSpectrum = sp; renderer.showSpectrogram = sg
+            renderer.showLoudness = l; renderer.showGoniometer = g; renderer.showCorrelation = c
+        }
+        let shots: [(String, Int, Int, (Bool, Bool, Bool, Bool, Bool, Bool))] = [
+            ("h-all", 2400, 144, (true, true, true, true, true, true)),
+            ("h-default", 2400, 112, (true, true, false, true, true, true)),
+            ("h-spectrogram", 1600, 112, (false, false, true, false, false, false)),
+            ("v-all", 260, 1800, (true, true, true, true, true, true)),
+        ]
+        for (name, w, h, f) in shots {
+            set(f.0, f.1, f.2, f.3, f.4, f.5)
+            // A few frames so smoothing, auto gain and the spectrogram history settle.
+            for _ in 0..<90 { _ = renderer.snapshot(width: w, height: h, scale: 2); usleep(16_000) }
+            guard let image = renderer.snapshot(width: w, height: h, scale: 2),
+                  let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: "\(dir)/\(name).png") as CFURL,
+                                                             "public.png" as CFString, 1, nil) else { continue }
+            CGImageDestinationAddImage(dest, image, nil)
+            CGImageDestinationFinalize(dest)
+        }
+        set(saved.0, saved.1, saved.2, saved.3, saved.4, saved.5)
+        FileManager.default.createFile(atPath: "\(dir)/done", contents: nil)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -199,12 +276,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(header("Show"))
         menu.addItem(item("Level Meters", #selector(toggleSection(_:)), "showMeters", checked: renderer.showMeters))
         menu.addItem(item("Spectrum", #selector(toggleSection(_:)), "showSpectrum", checked: renderer.showSpectrum))
+        menu.addItem(item("Spectrogram", #selector(toggleSection(_:)), "showSpectrogram", checked: renderer.showSpectrogram))
         menu.addItem(item("Loudness (LUFS)", #selector(toggleSection(_:)), "showLoudness", checked: renderer.showLoudness))
         menu.addItem(item("Goniometer", #selector(toggleSection(_:)), "showGoniometer", checked: renderer.showGoniometer))
         menu.addItem(item("Correlation", #selector(toggleSection(_:)), "showCorrelation", checked: renderer.showCorrelation))
         menu.addItem(.separator())
         menu.addItem(item("Meter dB Scale", #selector(toggleMeterScale(_:)), nil, checked: renderer.showMeterScale))
         menu.addItem(item("Goniometer Auto Gain", #selector(toggleAutoGain(_:)), nil, checked: renderer.goniometerAutoGain))
+        let speedMenu = NSMenu()
+        for sec in [5, 10, 20, 30] {
+            speedMenu.addItem(item("\(sec) s", #selector(setSpectrogramSeconds(_:)), sec,
+                                   checked: Int(renderer.spectrogramSeconds) == sec))
+        }
+        menu.addItem(submenu("Spectrogram History", speedMenu))
         menu.addItem(.separator())
 
         let targetMenu = NSMenu()
@@ -273,20 +357,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleSection(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String else { return }
         var meters = renderer.showMeters, spectrum = renderer.showSpectrum, loud = renderer.showLoudness
-        var gonio = renderer.showGoniometer, corr = renderer.showCorrelation
+        var gonio = renderer.showGoniometer, corr = renderer.showCorrelation, gram = renderer.showSpectrogram
         switch key {
         case "showMeters": meters.toggle()
         case "showSpectrum": spectrum.toggle()
         case "showGoniometer": gonio.toggle()
         case "showCorrelation": corr.toggle()
+        case "showSpectrogram": gram.toggle()
         default: loud.toggle()
         }
-        guard meters || spectrum || loud || gonio || corr else { return } // keep at least one section
+        guard meters || spectrum || loud || gonio || corr || gram else { return } // keep at least one section
         renderer.showMeters = meters
         renderer.showSpectrum = spectrum
         renderer.showLoudness = loud
         renderer.showGoniometer = gonio
         renderer.showCorrelation = corr
+        renderer.showSpectrogram = gram
+        defaults.set(gram, forKey: "showSpectrogram")
         defaults.set(meters, forKey: "showMeters")
         defaults.set(spectrum, forKey: "showSpectrum")
         defaults.set(loud, forKey: "showLoudness")
@@ -299,6 +386,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         renderer.showMeterScale.toggle()
         defaults.set(renderer.showMeterScale, forKey: "showMeterScale")
         exitIdle()
+    }
+
+    @objc private func setSpectrogramSeconds(_ sender: NSMenuItem) {
+        guard let sec = sender.representedObject as? Int else { return }
+        renderer.spectrogramSeconds = Float(sec)
+        defaults.set(Double(sec), forKey: "spectrogramSeconds")
     }
 
     @objc private func toggleAutoGain(_ sender: NSMenuItem) {

@@ -6,7 +6,7 @@ struct Quad {
     var rect: SIMD4<Float>   // x, y, w, h in pixels, origin bottom-left
     var c0: SIMD4<Float>     // color (gradient start)
     var c1: SIMD4<Float>     // gradient end color, or glyph uv rect (u0, vTop, u1, vBottom)
-    var params: SIMD4<Float> // x: gradient axis (0 = vertical, 1 = horizontal), y: 1 = glyph
+    var params: SIMD4<Float> // x: gradient axis (0 = vertical, 1 = horizontal), y: 1 = glyph, 2 = spectrogram
 }
 
 private struct QuadWriter {
@@ -23,6 +23,14 @@ private struct QuadWriter {
         count += 1
     }
 
+    /// Spectrogram: c1.x = u of the oldest column, c1.y = u span; timeAlongY for vertical bars.
+    mutating func spectrogram(_ r: SIMD4<Float>, uStart: Float, uSpan: Float, timeAlongY: Bool) {
+        guard count < capacity, r.z > 0, r.w > 0 else { return }
+        ptr[count] = Quad(rect: r, c0: SIMD4(1, 1, 1, 1), c1: SIMD4(uStart, uSpan, 0, 0),
+                          params: SIMD4(0, 2, timeAlongY ? 1 : 0, 0))
+        count += 1
+    }
+
     @inline(__always)
     mutating func glyph(_ x: Float, _ y: Float, _ w: Float, _ h: Float, _ color: SIMD4<Float>, _ uv: SIMD4<Float>) {
         guard count < capacity else { return }
@@ -35,7 +43,7 @@ private let shaderSource = """
 #include <metal_stdlib>
 using namespace metal;
 struct Quad { float4 rect; float4 c0; float4 c1; float4 params; };
-struct VOut { float4 pos [[position]]; float4 color; float2 uv; float glyph; };
+struct VOut { float4 pos [[position]]; float4 color; float2 uv; float mode; };
 vertex VOut vmain(uint vid [[vertex_id]], uint iid [[instance_id]],
                   const device Quad* quads [[buffer(0)]], constant float2& viewport [[buffer(1)]]) {
     Quad q = quads[iid];
@@ -43,8 +51,13 @@ vertex VOut vmain(uint vid [[vertex_id]], uint iid [[instance_id]],
     float2 p = q.rect.xy + corner * q.rect.zw;
     VOut o;
     o.pos = float4(p / viewport * 2.0 - 1.0, 0.0, 1.0);
-    o.glyph = q.params.y;
-    if (q.params.y > 0.5) {
+    o.mode = q.params.y;
+    if (q.params.y > 1.5) { // spectrogram: u = time (wrapping ring of columns), v = frequency row
+        float t = q.params.z > 0.5 ? corner.y : corner.x;
+        float f = q.params.z > 0.5 ? corner.x : corner.y;
+        o.color = q.c0;
+        o.uv = float2(q.c1.x + t * q.c1.y, f);
+    } else if (q.params.y > 0.5) {
         o.color = q.c0;
         o.uv = float2(mix(q.c1.x, q.c1.z, corner.x), mix(q.c1.w, q.c1.y, corner.y));
     } else {
@@ -53,8 +66,23 @@ vertex VOut vmain(uint vid [[vertex_id]], uint iid [[instance_id]],
     }
     return o;
 }
-fragment float4 fmain(VOut in [[stage_in]], texture2d<float> atlas [[texture(0)]]) {
-    if (in.glyph > 0.5) {
+float3 heat(float x) {
+    const float3 c0 = float3(0.03, 0.02, 0.10), c1 = float3(0.28, 0.06, 0.48), c2 = float3(0.76, 0.17, 0.38);
+    const float3 c3 = float3(0.98, 0.55, 0.14), c4 = float3(1.00, 0.97, 0.72);
+    float t = clamp(x, 0.0, 1.0) * 4.0;
+    if (t < 1.0) return mix(c0, c1, t);
+    if (t < 2.0) return mix(c1, c2, t - 1.0);
+    if (t < 3.0) return mix(c2, c3, t - 2.0);
+    return mix(c3, c4, t - 3.0);
+}
+fragment float4 fmain(VOut in [[stage_in]], texture2d<float> atlas [[texture(0)]],
+                      texture2d<float> spectrogram [[texture(1)]]) {
+    if (in.mode > 1.5) {
+        constexpr sampler sg(filter::linear, s_address::repeat, t_address::clamp_to_edge);
+        float v = spectrogram.sample(sg, in.uv).r;
+        return float4(heat(v), min(1.0, v * 3.0));
+    }
+    if (in.mode > 0.5) {
         constexpr sampler s(filter::linear);
         return float4(in.color.rgb, in.color.a * atlas.sample(s, in.uv).r);
     }
@@ -88,6 +116,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// dB numbers next to the level meters.
     var showMeterScale = true
     var showGoniometer = true
+    var showSpectrogram = false
+    /// Visible history of the spectrogram in seconds.
+    var spectrogramSeconds: Float = 10
     var showCorrelation = true
     /// Scales the goniometer so quiet material still fills the display.
     var goniometerAutoGain = true
@@ -119,6 +150,12 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// Latest samples drawn as goniometer dots (~32 ms at 48 kHz), oldest faintest.
     private let goniometerPoints = 1536
     private var goniometerGain: Float = 1
+    // Spectrogram: ring of columns in a texture; one tiny column upload per new column.
+    private let spectrogramWidth = 1024
+    private let spectrogramHeight = 512
+    private let spectrogramTexture: MTLTexture
+    private var spectrogramHead = 0 // next column to write = oldest column
+    private var spectrogramPending: Float = 0
     private var buffers: [MTLBuffer]
     private var bufferIndex = 0
     private let inFlight = DispatchSemaphore(value: 3)
@@ -129,8 +166,15 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let loudnessRowUnitWidth: Float
 
     init?(view: MTKView, analyzer: Analyzer, loudness: LoudnessMeter) {
+        let sgDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: 1024, height: 512, mipmapped: false)
+        sgDesc.usage = .shaderRead
+        sgDesc.storageMode = .shared
         guard let device = view.device, let queue = device.makeCommandQueue(),
-              let atlas = GlyphAtlas(device: device) else { return nil }
+              let atlas = GlyphAtlas(device: device),
+              let sgTexture = device.makeTexture(descriptor: sgDesc) else { return nil }
+        let zeros = [UInt8](repeating: 0, count: 1024 * 512)
+        sgTexture.replace(region: MTLRegionMake2D(0, 0, 1024, 512), mipmapLevel: 0, withBytes: zeros, bytesPerRow: 1024)
+        spectrogramTexture = sgTexture
         self.analyzer = analyzer
         self.loudness = loudness
         self.queue = queue
@@ -167,13 +211,46 @@ final class Renderer: NSObject, MTKViewDelegate {
     func resetClock() { lastTime = 0; silentSince = nil }
 
     func draw(in view: MTKView) {
-        let now = CACurrentMediaTime()
-        let dt = Float(lastTime == 0 ? 1.0 / 60 : min(0.1, now - lastTime))
-        lastTime = now
-
         let W = Float(view.drawableSize.width), H = Float(view.drawableSize.height)
         guard W > 2, H > 2 else { return }
         let s = Float(view.window?.backingScaleFactor ?? 2)
+        // Grab the drawable as late as possible (lower latency, shorter hold time).
+        renderFrame(W: W, H: H, s: s) {
+            guard let rpd = view.currentRenderPassDescriptor, let drawable = view.currentDrawable else { return nil }
+            return (rpd, drawable)
+        }
+    }
+
+    /// Debug: renders one frame offscreen at `width`×`height` pixels and returns it as an image.
+    func snapshot(width: Int, height: Int, scale: Float) -> CGImage? {
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+        desc.usage = [.renderTarget, .shaderRead]
+        desc.storageMode = .shared
+        guard let texture = queue.device.makeTexture(descriptor: desc) else { return nil }
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = texture
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].storeAction = .store
+        let bg = Palette.background
+        rpd.colorAttachments[0].clearColor = MTLClearColor(red: bg.red * bg.alpha, green: bg.green * bg.alpha,
+                                                           blue: bg.blue * bg.alpha, alpha: 1)
+        let cb = renderFrame(W: Float(width), H: Float(height), s: scale) { (rpd, nil) }
+        cb?.waitUntilCompleted()
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        texture.getBytes(&bytes, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+        guard let provider = CGDataProvider(data: Data(bytes) as CFData) else { return nil }
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                       space: CGColorSpaceCreateDeviceRGB(),
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+                       provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+    }
+
+    @discardableResult
+    private func renderFrame(W: Float, H: Float, s: Float,
+                             target: () -> (MTLRenderPassDescriptor, MTLDrawable?)?) -> MTLCommandBuffer? {
+        let now = CACurrentMediaTime()
+        let dt = Float(lastTime == 0 ? 1.0 / 60 : min(0.1, now - lastTime))
+        lastTime = now
         let horizontal = W >= H
         let showS = showSpectrum, showM = showMeters, showL = showLoudness
         let pad = 4 * s
@@ -188,15 +265,17 @@ final class Renderer: NSObject, MTKViewDelegate {
         var corr: SIMD4<Float>?
         var rows = 0
         var rowH: Float = 0
-        let loudBarIsFlex = showL && !showS && !showM
+        let hasSpectral = showS || showSpectrogram
+        var sgram: SIMD4<Float>?
+        let loudBarIsFlex = showL && !hasSpectral && !showM
         let showStereo = showGoniometer || showCorrelation
-        let stereoIsFlex = showStereo && !showS && !showM && !showL
+        let stereoIsFlex = showStereo && !hasSpectral && !showM && !showL
         let corrH = 5 * s
 
         if horizontal {
             let inner = H - 2 * pad
             var right = W - pad
-            if showM && showS {
+            if showM && hasSpectral {
                 let mw = 26 * s + (showMeterScale ? meterScaleColumnWidth(s) : 0)
                 meter = (SIMD4(right - mw, pad, mw, inner), false)
                 right -= mw + pad
@@ -227,11 +306,12 @@ final class Renderer: NSObject, MTKViewDelegate {
                 }
             }
             let flex = SIMD4(pad, pad, right - pad, inner)
-            if showS { spec = flex } else if showM { meter = (flex, true) }
+            if hasSpectral { (spec, sgram) = splitSpectral(flex, horizontal: true, pad: pad) }
+            else if showM { meter = (flex, true) }
         } else {
             let inner = W - 2 * pad
             var bottom = pad
-            if showM && showS {
+            if showM && hasSpectral {
                 let mh = max(90 * s, H * 0.25)
                 meter = (SIMD4(pad, bottom, inner, mh), false)
                 bottom += mh + pad
@@ -258,7 +338,8 @@ final class Renderer: NSObject, MTKViewDelegate {
                 }
             }
             let flex = SIMD4(pad, bottom, inner, H - pad - bottom)
-            if showS { spec = flex } else if showM { meter = (flex, false) }
+            if hasSpectral { (spec, sgram) = splitSpectral(flex, horizontal: false, pad: pad) }
+            else if showM { meter = (flex, false) }
         }
         if stereoIsFlex { // only the stereo section is visible: largest square, correlation below it
             let area = SIMD4(pad, pad, W - 2 * pad, H - 2 * pad)
@@ -271,13 +352,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
 
         let bandCount = spec.map { max(8, Int((horizontal ? $0.z : $0.w) / (3 * s))) } ?? 0
-        analyzer.update(dt: dt, now: now, bandCount: bandCount)
+        analyzer.update(dt: dt, now: now, bandCount: bandCount, spectrogramRows: sgram == nil ? 0 : spectrogramHeight)
+        if sgram != nil { advanceSpectrogram(dt: dt) }
 
         inFlight.wait()
         let buffer = buffers[bufferIndex]
         bufferIndex = (bufferIndex + 1) % buffers.count
         var w = QuadWriter(ptr: buffer.contents().bindMemory(to: Quad.self, capacity: maxQuads), capacity: maxQuads)
 
+        if let sgram { drawSpectrogram(&w, sgram, horizontal: horizontal, s: s) }
         if let spec { drawSpectrum(&w, spec, horizontal: horizontal, s: s) }
         if let (r, alongX) = meter { drawMeters(&w, r, levelAlongX: alongX, s: s) }
         if let (r, alongX) = loudBar { drawLoudnessBar(&w, r, alongX: alongX, s: s) }
@@ -285,11 +368,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         if let gonio, gonio.z >= 16 * s { drawGoniometer(&w, gonio, s: s, dt: dt) }
         if let corr { drawCorrelation(&w, corr, s: s) }
 
-        // Grab the drawable as late as possible (lower latency, shorter hold time).
-        guard let rpd = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
+        guard let (rpd, drawable) = target(),
               let cb = queue.makeCommandBuffer(), let enc = cb.makeRenderCommandEncoder(descriptor: rpd) else {
             inFlight.signal()
-            return
+            return nil
         }
         let sema = inFlight
         cb.addCompletedHandler { _ in sema.signal() }
@@ -299,10 +381,11 @@ final class Renderer: NSObject, MTKViewDelegate {
             var viewport = SIMD2<Float>(W, H)
             enc.setVertexBytes(&viewport, length: MemoryLayout<SIMD2<Float>>.size, index: 1)
             enc.setFragmentTexture(atlas.texture, index: 0)
+            enc.setFragmentTexture(spectrogramTexture, index: 1)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: w.count)
         }
         enc.endEncoding()
-        cb.present(drawable)
+        if let drawable { cb.present(drawable) }
         cb.commit()
 
         let silent = analyzer.isSilent && (!showL || loudness.shortTerm < -70)
@@ -315,6 +398,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         } else {
             silentSince = nil
         }
+        return cb
     }
 
     // MARK: Text
@@ -448,6 +532,50 @@ final class Renderer: NSObject, MTKViewDelegate {
             let p = log10f(f / 20) / 3 * length
             if horizontal { drawText(&w, text, x: r.x + p + 2 * s, y: r.y + s, height: labelH, color: Palette.label) }
             else { drawText(&w, text, x: r.x + 2 * s, y: r.y + p + s, height: labelH, color: Palette.label) }
+        }
+    }
+
+    // MARK: Spectrogram
+
+    /// Spectrum and spectrogram share the flex area: side by side in horizontal bars
+    /// (spectrum next to the meters), stacked in vertical bars.
+    private func splitSpectral(_ f: SIMD4<Float>, horizontal: Bool, pad: Float) -> (SIMD4<Float>?, SIMD4<Float>?) {
+        guard showSpectrum && showSpectrogram else { return showSpectrum ? (f, nil) : (nil, f) }
+        if horizontal {
+            let w = (f.z - pad) / 2
+            return (SIMD4(f.x + w + pad, f.y, w, f.w), SIMD4(f.x, f.y, w, f.w))
+        }
+        let h = (f.w - pad) / 2
+        return (SIMD4(f.x, f.y, f.z, h), SIMD4(f.x, f.y + h + pad, f.z, h))
+    }
+
+    /// Scrolls at a fixed rate independent of the frame rate: writes as many columns as are due.
+    private func advanceSpectrogram(dt: Float) {
+        spectrogramPending += dt * Float(spectrogramWidth) / max(1, spectrogramSeconds)
+        let due = min(Int(spectrogramPending), spectrogramWidth)
+        spectrogramPending -= Float(due)
+        guard due > 0 else { return }
+        let column = analyzer.spectrogramColumn
+        for _ in 0..<due {
+            spectrogramTexture.replace(region: MTLRegionMake2D(spectrogramHead, 0, 1, spectrogramHeight),
+                                       mipmapLevel: 0, withBytes: column, bytesPerRow: 1)
+            spectrogramHead = (spectrogramHead + 1) % spectrogramWidth
+        }
+    }
+
+    /// Horizontal bars: time runs left → right (newest at the right), low frequencies at the bottom.
+    /// Vertical bars: time runs bottom → top (newest at the top), low frequencies on the left.
+    private func drawSpectrogram(_ w: inout QuadWriter, _ r: SIMD4<Float>, horizontal: Bool, s: Float) {
+        let width = Float(spectrogramWidth)
+        w.spectrogram(r, uStart: (Float(spectrogramHead) + 0.5) / width, uSpan: (width - 1) / width,
+                      timeAlongY: !horizontal)
+        let freqExtent = horizontal ? r.w : r.z
+        guard freqExtent >= 26 * s else { return }
+        let labelH = 11 * s
+        for (f, text) in Self.frequencyLabels {
+            let p = log10f(f / 20) / 3 * freqExtent
+            if horizontal { drawText(&w, text, x: r.x + 2 * s, y: r.y + p - labelH * 0.5, height: labelH, color: Palette.label) }
+            else { drawText(&w, text, x: r.x + p + 2 * s, y: r.y + s, height: labelH, color: Palette.label) }
         }
     }
 
