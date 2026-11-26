@@ -1,0 +1,437 @@
+import MetalKit
+import QuartzCore
+
+/// One instanced rectangle. Everything on screen (bars, grid, text) is drawn as these, in one draw call.
+struct Quad {
+    var rect: SIMD4<Float>   // x, y, w, h in pixels, origin bottom-left
+    var c0: SIMD4<Float>     // color (gradient start)
+    var c1: SIMD4<Float>     // gradient end color, or glyph uv rect (u0, vTop, u1, vBottom)
+    var params: SIMD4<Float> // x: gradient axis (0 = vertical, 1 = horizontal), y: 1 = glyph
+}
+
+private struct QuadWriter {
+    let ptr: UnsafeMutablePointer<Quad>
+    let capacity: Int
+    var count = 0
+
+    @inline(__always)
+    mutating func add(_ x: Float, _ y: Float, _ w: Float, _ h: Float,
+                      _ c0: SIMD4<Float>, _ c1: SIMD4<Float>? = nil, horizontalGradient: Bool = false) {
+        guard count < capacity, w > 0, h > 0 else { return }
+        ptr[count] = Quad(rect: SIMD4(x, y, w, h), c0: c0, c1: c1 ?? c0,
+                          params: SIMD4(horizontalGradient ? 1 : 0, 0, 0, 0))
+        count += 1
+    }
+
+    @inline(__always)
+    mutating func glyph(_ x: Float, _ y: Float, _ w: Float, _ h: Float, _ color: SIMD4<Float>, _ uv: SIMD4<Float>) {
+        guard count < capacity else { return }
+        ptr[count] = Quad(rect: SIMD4(x, y, w, h), c0: color, c1: uv, params: SIMD4(0, 1, 0, 0))
+        count += 1
+    }
+}
+
+private let shaderSource = """
+#include <metal_stdlib>
+using namespace metal;
+struct Quad { float4 rect; float4 c0; float4 c1; float4 params; };
+struct VOut { float4 pos [[position]]; float4 color; float2 uv; float glyph; };
+vertex VOut vmain(uint vid [[vertex_id]], uint iid [[instance_id]],
+                  const device Quad* quads [[buffer(0)]], constant float2& viewport [[buffer(1)]]) {
+    Quad q = quads[iid];
+    float2 corner = float2(vid & 1, vid >> 1);
+    float2 p = q.rect.xy + corner * q.rect.zw;
+    VOut o;
+    o.pos = float4(p / viewport * 2.0 - 1.0, 0.0, 1.0);
+    o.glyph = q.params.y;
+    if (q.params.y > 0.5) {
+        o.color = q.c0;
+        o.uv = float2(mix(q.c1.x, q.c1.z, corner.x), mix(q.c1.w, q.c1.y, corner.y));
+    } else {
+        o.color = mix(q.c0, q.c1, q.params.x > 0.5 ? corner.x : corner.y);
+        o.uv = float2(0.0);
+    }
+    return o;
+}
+fragment float4 fmain(VOut in [[stage_in]], texture2d<float> atlas [[texture(0)]]) {
+    if (in.glyph > 0.5) {
+        constexpr sampler s(filter::linear);
+        return float4(in.color.rgb, in.color.a * atlas.sample(s, in.uv).r);
+    }
+    return in.color;
+}
+"""
+
+private enum Palette {
+    static let background = MTLClearColor(red: 0.055, green: 0.058, blue: 0.066, alpha: 0.92)
+    static let track = SIMD4<Float>(1, 1, 1, 0.06)
+    static let grid = SIMD4<Float>(1, 1, 1, 0.07)
+    static let gridStrong = SIMD4<Float>(1, 1, 1, 0.14)
+    static let label = SIMD4<Float>(1, 1, 1, 0.42)
+    static let text = SIMD4<Float>(1, 1, 1, 0.92)
+    static let green = SIMD4<Float>(0.22, 0.85, 0.48, 1)
+    static let yellow = SIMD4<Float>(0.98, 0.80, 0.22, 1)
+    static let red = SIMD4<Float>(0.96, 0.30, 0.26, 1)
+    static let specLow = SIMD4<Float>(0.13, 0.38, 0.85, 0.85)
+    static let specHigh = SIMD4<Float>(0.50, 0.88, 1.00, 1.00)
+    static let loudness = SIMD4<Float>(0.30, 0.82, 0.86, 1)
+}
+
+final class Renderer: NSObject, MTKViewDelegate {
+    let analyzer: Analyzer
+    let loudness: LoudnessMeter
+    var showMeters = true
+    var showSpectrum = true
+    var showLoudness = true
+    /// LUFS target for coloring and the target tick; nil = off.
+    var loudnessTarget: Double? = -14
+    /// Called when everything has decayed to silence for a moment → caller can pause the view.
+    var onIdle: (() -> Void)?
+
+    // Display ranges
+    let meterMinDb: Float = -60
+    let spectrumMinDb: Float = -90
+    let spectrumMaxDb: Float = 0
+    let loudnessMinLufs: Float = -48
+
+    // Static so the per-frame code never allocates.
+    private static let gridFrequencies: [(Float, Bool)] = [(50, false), (100, true), (200, false), (500, false),
+                                                           (1000, true), (2000, false), (5000, false), (10000, true)]
+    private static let frequencyLabels: [(Float, StaticString)] = [(100, "100"), (1000, "1k"), (10000, "10k")]
+    private static let meterGridDb: [Float] = [-6, -12, -18, -24, -36, -48]
+
+    private let queue: MTLCommandQueue
+    private let pipeline: MTLRenderPipelineState
+    private let atlas: GlyphAtlas
+    private let maxQuads = 4096
+    private var buffers: [MTLBuffer]
+    private var bufferIndex = 0
+    private let inFlight = DispatchSemaphore(value: 3)
+    private var lastTime: CFTimeInterval = 0
+    private var silentSince: CFTimeInterval?
+    private var scratch = [UInt8](repeating: 0, count: 16)
+    /// Width of one loudness text row ("M" + gap + "-00.0") per pixel of row height.
+    private let loudnessRowUnitWidth: Float
+
+    init?(view: MTKView, analyzer: Analyzer, loudness: LoudnessMeter) {
+        guard let device = view.device, let queue = device.makeCommandQueue(),
+              let atlas = GlyphAtlas(device: device) else { return nil }
+        self.analyzer = analyzer
+        self.loudness = loudness
+        self.queue = queue
+        self.atlas = atlas
+        do {
+            let lib = try device.makeLibrary(source: shaderSource, options: nil)
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = lib.makeFunction(name: "vmain")
+            desc.fragmentFunction = lib.makeFunction(name: "fmain")
+            let ca = desc.colorAttachments[0]!
+            ca.pixelFormat = view.colorPixelFormat
+            ca.isBlendingEnabled = true
+            ca.sourceRGBBlendFactor = .sourceAlpha
+            ca.destinationRGBBlendFactor = .oneMinusSourceAlpha
+            ca.sourceAlphaBlendFactor = .one
+            ca.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            pipeline = try device.makeRenderPipelineState(descriptor: desc)
+        } catch {
+            NSLog("Metal setup failed: \(error)")
+            return nil
+        }
+        buffers = (0..<3).compactMap { _ in
+            device.makeBuffer(length: MemoryLayout<Quad>.stride * 4096, options: .storageModeShared)
+        }
+        let sample: StaticString = "-00.0"
+        let valueWidth = sample.withUTF8Buffer { atlas.width($0, height: atlas.cellHeight) }
+        loudnessRowUnitWidth = (atlas.advance[Int(UInt8(ascii: "M"))] + valueWidth) / atlas.cellHeight + 0.35
+        super.init()
+        view.clearColor = Palette.background
+    }
+
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+    func resetClock() { lastTime = 0; silentSince = nil }
+
+    func draw(in view: MTKView) {
+        let now = CACurrentMediaTime()
+        let dt = Float(lastTime == 0 ? 1.0 / 60 : min(0.1, now - lastTime))
+        lastTime = now
+
+        let W = Float(view.drawableSize.width), H = Float(view.drawableSize.height)
+        guard W > 2, H > 2 else { return }
+        let s = Float(view.window?.backingScaleFactor ?? 2)
+        let horizontal = W >= H
+        let showS = showSpectrum, showM = showMeters, showL = showLoudness
+        let pad = 4 * s
+
+        // MARK: Layout. The "flex" area goes to the spectrum, else the meters, else the loudness bar.
+        var spec: SIMD4<Float>?
+        var meter: (SIMD4<Float>, Bool)?   // rect, level along x
+        var loudText: SIMD4<Float>?
+        var loudBar: (SIMD4<Float>, Bool)?
+        var rows = 0
+        var rowH: Float = 0
+        let loudBarIsFlex = showL && !showS && !showM
+
+        if horizontal {
+            let inner = H - 2 * pad
+            var right = W - pad
+            if showM && showS {
+                meter = (SIMD4(right - 26 * s, pad, 26 * s, inner), false)
+                right -= 26 * s + pad
+            }
+            if showL {
+                rows = inner >= 30 * s ? 3 : inner >= 19 * s ? 2 : 1
+                rowH = min(inner / Float(rows), 16 * s)
+                let textW = loudnessRowUnitWidth * rowH
+                if !loudBarIsFlex {
+                    loudBar = (SIMD4(right - 8 * s, pad, 8 * s, inner), false)
+                    right -= 8 * s + 4 * s
+                }
+                loudText = SIMD4(right - textW, pad + (inner - rowH * Float(rows)) / 2, textW, rowH * Float(rows))
+                right -= textW + pad
+                if loudBarIsFlex { loudBar = (SIMD4(pad, pad, right - pad, inner), true) }
+            }
+            let flex = SIMD4(pad, pad, right - pad, inner)
+            if showS { spec = flex } else if showM { meter = (flex, true) }
+        } else {
+            let inner = W - 2 * pad
+            var bottom = pad
+            if showM && showS {
+                let mh = max(90 * s, H * 0.25)
+                meter = (SIMD4(pad, bottom, inner, mh), false)
+                bottom += mh + pad
+            }
+            if showL {
+                rows = 3
+                rowH = min(16 * s, inner / loudnessRowUnitWidth)
+                if !loudBarIsFlex {
+                    loudBar = (SIMD4(pad, bottom, inner, 6 * s), true)
+                    bottom += 6 * s + 3 * s
+                }
+                loudText = SIMD4(pad, bottom, inner, rowH * 3)
+                bottom += rowH * 3 + pad
+                if loudBarIsFlex { loudBar = (SIMD4(pad, bottom, inner, H - pad - bottom), false) }
+            }
+            let flex = SIMD4(pad, bottom, inner, H - pad - bottom)
+            if showS { spec = flex } else if showM { meter = (flex, false) }
+        }
+
+        let bandCount = spec.map { max(8, Int((horizontal ? $0.z : $0.w) / (3 * s))) } ?? 0
+        analyzer.update(dt: dt, now: now, bandCount: bandCount)
+
+        inFlight.wait()
+        let buffer = buffers[bufferIndex]
+        bufferIndex = (bufferIndex + 1) % buffers.count
+        var w = QuadWriter(ptr: buffer.contents().bindMemory(to: Quad.self, capacity: maxQuads), capacity: maxQuads)
+
+        if let spec { drawSpectrum(&w, spec, horizontal: horizontal, s: s) }
+        if let (r, alongX) = meter { drawMeters(&w, r, levelAlongX: alongX, s: s) }
+        if let (r, alongX) = loudBar { drawLoudnessBar(&w, r, alongX: alongX, s: s) }
+        if let loudText { drawLoudnessText(&w, loudText, rows: rows, rowHeight: rowH) }
+
+        // Grab the drawable as late as possible (lower latency, shorter hold time).
+        guard let rpd = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
+              let cb = queue.makeCommandBuffer(), let enc = cb.makeRenderCommandEncoder(descriptor: rpd) else {
+            inFlight.signal()
+            return
+        }
+        let sema = inFlight
+        cb.addCompletedHandler { _ in sema.signal() }
+        if w.count > 0 {
+            enc.setRenderPipelineState(pipeline)
+            enc.setVertexBuffer(buffer, offset: 0, index: 0)
+            var viewport = SIMD2<Float>(W, H)
+            enc.setVertexBytes(&viewport, length: MemoryLayout<SIMD2<Float>>.size, index: 1)
+            enc.setFragmentTexture(atlas.texture, index: 0)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: w.count)
+        }
+        enc.endEncoding()
+        cb.present(drawable)
+        cb.commit()
+
+        let silent = analyzer.isSilent && (!showL || loudness.shortTerm < -70)
+        if silent {
+            if let since = silentSince {
+                if now - since > 1.0 { silentSince = nil; onIdle?() }
+            } else {
+                silentSince = now
+            }
+        } else {
+            silentSince = nil
+        }
+    }
+
+    // MARK: Text
+
+    private func drawText(_ w: inout QuadWriter, _ text: UnsafeBufferPointer<UInt8>,
+                          x: Float, y: Float, height: Float, color: SIMD4<Float>) {
+        let scale = height / atlas.cellHeight
+        var pen = x
+        for c in text where c < 128 {
+            let uv = atlas.uv[Int(c)]
+            if c != 32 && uv.z > uv.x {
+                w.glyph(pen - atlas.padding * scale, y, atlas.cellWidth * scale, height, color, uv)
+            }
+            pen += atlas.advance[Int(c)] * scale
+        }
+    }
+
+    private func drawText(_ w: inout QuadWriter, _ text: StaticString,
+                          x: Float, y: Float, height: Float, color: SIMD4<Float>) {
+        text.withUTF8Buffer { drawText(&w, $0, x: x, y: y, height: height, color: color) }
+    }
+
+    /// Formats LUFS as e.g. "-14.2" into `scratch` without allocating; "--.-" when below -70.
+    private func formatLoudness(_ value: Double) -> Int {
+        var n = 0
+        func put(_ c: UInt8) { scratch[n] = c; n += 1 }
+        guard value > -70 else {
+            for c in "--.-".utf8 { put(c) }
+            return n
+        }
+        let tenths = Int((abs(value) * 10).rounded())
+        if value < 0 && tenths != 0 { put(UInt8(ascii: "-")) } else if value > 0 { put(UInt8(ascii: "+")) }
+        let whole = tenths / 10
+        if whole >= 10 { put(UInt8(ascii: "0") + UInt8(whole / 10 % 10)) }
+        put(UInt8(ascii: "0") + UInt8(whole % 10))
+        put(UInt8(ascii: "."))
+        put(UInt8(ascii: "0") + UInt8(tenths % 10))
+        return n
+    }
+
+    private func targetColor(_ value: Double) -> SIMD4<Float> {
+        guard let target = loudnessTarget, value > -70 else { return Palette.text }
+        let diff = value - target
+        if abs(diff) <= 1 { return Palette.green }
+        if diff > 3 { return Palette.red }
+        if diff > 1 { return Palette.yellow }
+        return Palette.text
+    }
+
+    // MARK: Loudness
+
+    private func drawLoudnessText(_ w: inout QuadWriter, _ r: SIMD4<Float>, rows: Int, rowHeight h: Float) {
+        // Priority when space is short: S, then I, then M. Displayed top to bottom: M, S, I.
+        let m = loudness.momentary, st = loudness.shortTerm, i = loudness.integrated
+        var y = r.y + r.w - h
+        func row(_ label: StaticString, _ value: Double, color: SIMD4<Float>) {
+            drawText(&w, label, x: r.x, y: y, height: h, color: Palette.label)
+            let n = formatLoudness(value)
+            scratch.withUnsafeBufferPointer { buf in
+                let text = UnsafeBufferPointer(rebasing: buf[0..<n])
+                let tw = atlas.width(text, height: h)
+                drawText(&w, text, x: r.x + r.z - tw, y: y, height: h, color: color)
+            }
+            y -= h
+        }
+        if rows >= 3 { row("M", m, color: Palette.text) }
+        if rows >= 1 { row("S", st, color: targetColor(st)) }
+        if rows >= 2 { row("I", i, color: targetColor(i)) }
+    }
+
+    private func drawLoudnessBar(_ w: inout QuadWriter, _ r: SIMD4<Float>, alongX: Bool, s: Float) {
+        let length = alongX ? r.z : r.w
+        let range = -loudnessMinLufs
+        func pos(_ lufs: Double) -> Float { min(1, max(0, (Float(lufs) - loudnessMinLufs) / range)) * length }
+        func rect(_ a: Float, _ la: Float, _ c: SIMD4<Float>) {
+            if alongX { w.add(r.x + a, r.y, la, r.w, c) } else { w.add(r.x, r.y + a, r.z, la, c) }
+        }
+        rect(0, length, Palette.track)
+        rect(0, pos(loudness.momentary), Palette.loudness)
+        if let target = loudnessTarget {
+            let t = pos(target)
+            rect(t - 0.75 * s, 1.5 * s, SIMD4(1, 1, 1, 0.75))
+        }
+    }
+
+    // MARK: Spectrum
+
+    private func drawSpectrum(_ w: inout QuadWriter, _ r: SIMD4<Float>, horizontal: Bool, s: Float) {
+        let length = horizontal ? r.z : r.w
+        let depth = horizontal ? r.w : r.z
+        let hair = max(1, s * 0.5)
+
+        // Frequency grid
+        for (f, strong) in Self.gridFrequencies {
+            let p = log10f(f / 20) / 3 * length
+            if horizontal { w.add(r.x + p, r.y, hair, depth, strong ? Palette.gridStrong : Palette.grid) }
+            else { w.add(r.x, r.y + p, depth, hair, strong ? Palette.gridStrong : Palette.grid) }
+        }
+        // Level grid every 12 dB
+        var dbLine: Float = -12
+        while dbLine > spectrumMinDb {
+            let p = (dbLine - spectrumMinDb) / (spectrumMaxDb - spectrumMinDb) * depth
+            if horizontal { w.add(r.x, r.y + p, length, hair, Palette.grid) }
+            else { w.add(r.x + p, r.y, hair, length, Palette.grid) }
+            dbLine -= 12
+        }
+
+        let n = analyzer.bandCount
+        if n > 0 {
+            let step = length / Float(n)
+            let gap: Float = step >= 3 ? max(1, s * 0.5) : 0
+            let range = spectrumMaxDb - spectrumMinDb
+            let bands = analyzer.bands
+            for i in 0..<n {
+                let v = min(1, max(0, (bands[i] - spectrumMinDb) / range))
+                guard v > 0.002 else { continue }
+                let top = Palette.specLow + (Palette.specHigh - Palette.specLow) * v
+                let pos = Float(i) * step
+                if horizontal {
+                    w.add(r.x + pos, r.y, step - gap, v * depth, Palette.specLow, top)
+                } else {
+                    w.add(r.x, r.y + pos, v * depth, step - gap, Palette.specLow, top, horizontalGradient: true)
+                }
+            }
+        }
+
+        // Frequency labels, only when there is room for them.
+        let labelH = 11 * s
+        guard depth >= 26 * s else { return }
+        for (f, text) in Self.frequencyLabels {
+            let p = log10f(f / 20) / 3 * length
+            if horizontal { drawText(&w, text, x: r.x + p + 2 * s, y: r.y + s, height: labelH, color: Palette.label) }
+            else { drawText(&w, text, x: r.x + 2 * s, y: r.y + p + s, height: labelH, color: Palette.label) }
+        }
+    }
+
+    // MARK: Meters
+
+    private func drawMeters(_ w: inout QuadWriter, _ r: SIMD4<Float>, levelAlongX: Bool, s: Float) {
+        // Work in meter-local coordinates: a = along the level axis, b = across.
+        let length = levelAlongX ? r.z : r.w
+        let across = levelAlongX ? r.w : r.z
+        let clipSize = 3 * s
+        let gap = max(2, 2 * s)
+        let barLen = length - clipSize - gap
+        let barW = (across - gap) / 2
+
+        func rect(_ a: Float, _ b: Float, _ la: Float, _ lb: Float, _ c: SIMD4<Float>) {
+            if levelAlongX { w.add(r.x + a, r.y + b, la, lb, c) }
+            else { w.add(r.x + b, r.y + a, lb, la, c) }
+        }
+        func level(_ db: Float) -> Float { min(1, max(0, (db - meterMinDb) / -meterMinDb)) * barLen }
+
+        let zoneYellow = level(-12), zoneRed = level(-3)
+        func zoned(_ b: Float, _ end: Float, alpha: Float) {
+            var c = Palette.green; c.w = alpha
+            rect(0, b, min(end, zoneYellow), barW, c)
+            if end > zoneYellow { c = Palette.yellow; c.w = alpha; rect(zoneYellow, b, min(end, zoneRed) - zoneYellow, barW, c) }
+            if end > zoneRed { c = Palette.red; c.w = alpha; rect(zoneRed, b, end - zoneRed, barW, c) }
+        }
+        func zoneColor(_ a: Float) -> SIMD4<Float> { a >= zoneRed ? Palette.red : a >= zoneYellow ? Palette.yellow : Palette.green }
+
+        for ch in 0..<2 {
+            let b = Float(ch) * (barW + gap)
+            rect(0, b, barLen, barW, Palette.track)
+            zoned(b, level(analyzer.peak[ch]), alpha: 0.35)          // sample peak (light)
+            zoned(b, level(analyzer.rms[ch]), alpha: 1.0)            // RMS (solid)
+            let h = level(analyzer.hold[ch])
+            if h > 0 { rect(h - 1.5 * s, b, 1.5 * s, barW, zoneColor(h)) } // peak hold
+            rect(barLen + gap, b, clipSize, barW, analyzer.clipped ? Palette.red : Palette.track)
+        }
+        for db in Self.meterGridDb {
+            rect(level(db), 0, max(1, s * 0.5), across, Palette.grid)
+        }
+    }
+}

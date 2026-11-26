@@ -1,0 +1,336 @@
+import AppKit
+import MetalKit
+
+enum DockEdge: String, CaseIterable {
+    case top = "Top", bottom = "Bottom", left = "Left", right = "Right"
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let ring = RingBuffer()
+    private let loudness = LoudnessMeter()
+    private lazy var capture = AudioCapture(ring: ring, loudness: loudness)
+    private lazy var analyzer = Analyzer(ring: ring)
+    private var panel: MeterPanel!
+    private var meterView: MeterView!
+    private var renderer: Renderer!
+    private var statusItem: NSStatusItem!
+    private let menu = NSMenu()
+    private var wakeTimer: Timer?
+    private var isIdle = false
+    private let defaults = UserDefaults.standard
+
+    // MARK: Settings
+
+    private var source: CaptureSource {
+        get { CaptureSource(rawValue: defaults.string(forKey: "source") ?? "") ?? .ableton }
+        set { defaults.set(newValue.rawValue, forKey: "source") }
+    }
+    private func flag(_ key: String, default value: Bool = true) -> Bool {
+        defaults.object(forKey: key) == nil ? value : defaults.bool(forKey: key)
+    }
+    /// LUFS target; 0 means off.
+    private var loudnessTarget: Double {
+        get { defaults.object(forKey: "loudnessTarget") == nil ? -14 : defaults.double(forKey: "loudnessTarget") }
+        set { defaults.set(newValue, forKey: "loudnessTarget") }
+    }
+    private var fps: Int {
+        get { let v = defaults.integer(forKey: "fps"); return v == 0 ? 60 : v }
+        set { defaults.set(newValue, forKey: "fps") }
+    }
+    private var thickness: CGFloat {
+        get { let v = defaults.double(forKey: "thickness"); return v == 0 ? 56 : v }
+        set { defaults.set(Double(newValue), forKey: "thickness") }
+    }
+    private var dockEdge: DockEdge? {
+        get { DockEdge(rawValue: defaults.string(forKey: "dockEdge") ?? "") }
+        set { defaults.set(newValue?.rawValue, forKey: "dockEdge") }
+    }
+    private var clickThrough: Bool {
+        get { defaults.bool(forKey: "clickThrough") }
+        set { defaults.set(newValue, forKey: "clickThrough") }
+    }
+
+    // MARK: Lifecycle
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        guard let device = MTLCreateSystemDefaultDevice() else { fatalError("Metal not available") }
+
+        panel = MeterPanel(contentRect: NSRect(x: 200, y: 200, width: 900, height: 56))
+        meterView = MeterView(frame: NSRect(origin: .zero, size: panel.frame.size), device: device)
+        meterView.colorPixelFormat = .bgra8Unorm
+        meterView.framebufferOnly = true
+        meterView.enableSetNeedsDisplay = false
+        meterView.autoResizeDrawable = true
+        meterView.wantsLayer = true
+        meterView.layer?.isOpaque = false
+        meterView.layer?.cornerRadius = 6
+        meterView.layer?.masksToBounds = true
+        meterView.menu = menu
+        renderer = Renderer(view: meterView, analyzer: analyzer, loudness: loudness)
+        meterView.delegate = renderer
+        renderer.showMeters = flag("showMeters")
+        renderer.showSpectrum = flag("showSpectrum")
+        renderer.showLoudness = flag("showLoudness")
+        renderer.loudnessTarget = loudnessTarget == 0 ? nil : loudnessTarget
+        meterView.onDoubleClick = { [weak self] in self?.loudness.resetIntegrated() }
+        renderer.onIdle = { [weak self] in self?.enterIdle() }
+        applyFPS()
+        panel.contentView = meterView
+        panel.ignoresMouseEvents = clickThrough
+
+        if !panel.setFrameUsingName("MeterPanel") { dock(.bottom) }
+        panel.setFrameAutosaveName("MeterPanel")
+
+        menu.delegate = self
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem.button?.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: "AudioMonitor")
+        statusItem.menu = menu
+
+        NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification,
+                                               object: panel, queue: .main) { [weak self] _ in
+            self?.updatePaused()
+        }
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            guard let self, let edge = self.dockEdge else { return }
+            self.dock(edge)
+        }
+
+        capture.source = source
+        capture.onChange = { [weak self] in
+            guard let self else { return }
+            self.analyzer.sampleRate = self.capture.sampleRate
+            self.exitIdle()
+        }
+        capture.start()
+
+        // AM_DEBUG=/path/to/file.log → one status line per second.
+        if let path = ProcessInfo.processInfo.environment["AM_DEBUG"] {
+            FileManager.default.createFile(atPath: path, contents: nil)
+            let handle = FileHandle(forWritingAtPath: path)
+            Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                let line = String(format: "status=%@ frames=%ld peak=%.4f rmsL=%.1f M=%.1f S=%.1f I=%.1f paused=%d\n",
+                                  self.capture.status, self.ring.framesWritten, self.ring.currentPeak(),
+                                  self.analyzer.rms.x, self.loudness.momentary, self.loudness.shortTerm,
+                                  self.loudness.integrated, self.meterView.isPaused ? 1 : 0)
+                handle?.write(line.data(using: .utf8)!)
+            }
+        }
+
+        panel.orderFrontRegardless()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        capture.stop()
+    }
+
+    // MARK: Idle / visibility (no rendering at all when there is nothing to show)
+
+    private func enterIdle() {
+        guard !isIdle else { return }
+        isIdle = true
+        updatePaused()
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if self.ring.currentPeak() > 1e-5 { self.exitIdle() }
+        }
+        timer.tolerance = 0.05
+        RunLoop.main.add(timer, forMode: .common)
+        wakeTimer = timer
+    }
+
+    private func exitIdle() {
+        wakeTimer?.invalidate()
+        wakeTimer = nil
+        isIdle = false
+        updatePaused()
+    }
+
+    private func updatePaused() {
+        let visible = panel.isVisible && panel.occlusionState.contains(.visible)
+        let paused = isIdle || !visible
+        if meterView.isPaused != paused {
+            if !paused { renderer.resetClock() }
+            meterView.isPaused = paused
+        }
+    }
+
+    private func applyFPS() {
+        meterView.preferredFramesPerSecond = fps
+    }
+
+    // MARK: Docking
+
+    private func dock(_ edge: DockEdge) {
+        guard let screen = panel.screen ?? NSScreen.main else { return }
+        let vf = screen.visibleFrame
+        let t = thickness
+        let frame: NSRect
+        switch edge {
+        case .top: frame = NSRect(x: vf.minX, y: vf.maxY - t, width: vf.width, height: t)
+        case .bottom: frame = NSRect(x: vf.minX, y: vf.minY, width: vf.width, height: t)
+        case .left: frame = NSRect(x: vf.minX, y: vf.minY, width: t, height: vf.height)
+        case .right: frame = NSRect(x: vf.maxX - t, y: vf.minY, width: t, height: vf.height)
+        }
+        dockEdge = edge
+        panel.setFrame(frame, display: true)
+    }
+
+    // MARK: Menu (status bar icon and right-click on the meter)
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let status = NSMenuItem(title: capture.status, action: nil, keyEquivalent: "")
+        status.isEnabled = false
+        menu.addItem(status)
+        menu.addItem(.separator())
+
+        menu.addItem(header("Source"))
+        for s in CaptureSource.allCases {
+            menu.addItem(item(s.rawValue, #selector(setSource(_:)), s.rawValue, checked: s == source))
+        }
+        menu.addItem(.separator())
+
+        menu.addItem(header("Show"))
+        menu.addItem(item("Level Meters", #selector(toggleSection(_:)), "showMeters", checked: renderer.showMeters))
+        menu.addItem(item("Spectrum", #selector(toggleSection(_:)), "showSpectrum", checked: renderer.showSpectrum))
+        menu.addItem(item("Loudness (LUFS)", #selector(toggleSection(_:)), "showLoudness", checked: renderer.showLoudness))
+        menu.addItem(.separator())
+
+        let targetMenu = NSMenu()
+        let targets: [(String, Double)] = [("Off", 0), ("-23 LUFS (EBU R128 broadcast)", -23),
+                                           ("-16 LUFS (Apple Music)", -16), ("-14 LUFS (Spotify, YouTube)", -14),
+                                           ("-11 LUFS (loud)", -11), ("-9 LUFS (club)", -9)]
+        for (title, value) in targets {
+            targetMenu.addItem(item(title, #selector(setTarget(_:)), value, checked: value == loudnessTarget))
+        }
+        menu.addItem(submenu("Loudness Target", targetMenu))
+        menu.addItem(item("Reset Integrated Loudness (double-click meter)", #selector(resetLoudness(_:)), nil))
+        menu.addItem(.separator())
+
+        let dockMenu = NSMenu()
+        for e in DockEdge.allCases {
+            dockMenu.addItem(item(e.rawValue + " Edge", #selector(setDock(_:)), e.rawValue, checked: e == dockEdge))
+        }
+        dockMenu.addItem(.separator())
+        dockMenu.addItem(item("Free Floating", #selector(undock(_:)), nil, checked: dockEdge == nil))
+        menu.addItem(submenu("Dock", dockMenu))
+
+        let thicknessMenu = NSMenu()
+        for t in [24, 32, 48, 56, 72, 96, 128] {
+            thicknessMenu.addItem(item("\(t) pt", #selector(setThickness(_:)), t, checked: Int(thickness) == t))
+        }
+        menu.addItem(submenu("Thickness", thicknessMenu))
+
+        let fpsMenu = NSMenu()
+        for f in [30, 60, 120] {
+            fpsMenu.addItem(item("\(f) fps", #selector(setFPS(_:)), f, checked: f == fps))
+        }
+        menu.addItem(submenu("Frame Rate", fpsMenu))
+
+        menu.addItem(item("Click-Through", #selector(toggleClickThrough(_:)), nil, checked: clickThrough))
+        menu.addItem(item(panel.isVisible ? "Hide Meter" : "Show Meter", #selector(toggleVisible(_:)), nil))
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "Quit AudioMonitor", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+    }
+
+    private func header(_ title: String) -> NSMenuItem {
+        if #available(macOS 14.0, *) { return NSMenuItem.sectionHeader(title: title) }
+        let i = NSMenuItem(title: title, action: nil, keyEquivalent: ""); i.isEnabled = false; return i
+    }
+
+    private func item(_ title: String, _ action: Selector, _ value: Any?, checked: Bool = false) -> NSMenuItem {
+        let i = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        i.target = self
+        i.representedObject = value
+        i.state = checked ? .on : .off
+        return i
+    }
+
+    private func submenu(_ title: String, _ sub: NSMenu) -> NSMenuItem {
+        let i = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        i.submenu = sub
+        return i
+    }
+
+    @objc private func setSource(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let s = CaptureSource(rawValue: raw) else { return }
+        source = s
+        capture.source = s
+        capture.start()
+    }
+
+    @objc private func toggleSection(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String else { return }
+        var meters = renderer.showMeters, spectrum = renderer.showSpectrum, loud = renderer.showLoudness
+        switch key {
+        case "showMeters": meters.toggle()
+        case "showSpectrum": spectrum.toggle()
+        default: loud.toggle()
+        }
+        guard meters || spectrum || loud else { return } // keep at least one section
+        renderer.showMeters = meters
+        renderer.showSpectrum = spectrum
+        renderer.showLoudness = loud
+        defaults.set(meters, forKey: "showMeters")
+        defaults.set(spectrum, forKey: "showSpectrum")
+        defaults.set(loud, forKey: "showLoudness")
+        exitIdle()
+    }
+
+    @objc private func setTarget(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? Double else { return }
+        loudnessTarget = value
+        renderer.loudnessTarget = value == 0 ? nil : value
+        exitIdle()
+    }
+
+    @objc private func resetLoudness(_ sender: NSMenuItem) {
+        loudness.resetIntegrated()
+        exitIdle()
+    }
+
+    @objc private func setDock(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let e = DockEdge(rawValue: raw) else { return }
+        dock(e)
+        exitIdle()
+    }
+
+    @objc private func undock(_ sender: NSMenuItem) {
+        dockEdge = nil
+        let f = panel.frame
+        let size = f.width >= f.height ? NSSize(width: 900, height: thickness) : NSSize(width: thickness, height: 600)
+        panel.setFrame(NSRect(origin: NSPoint(x: f.midX - size.width / 2, y: f.midY - size.height / 2), size: size), display: true)
+        exitIdle()
+    }
+
+    @objc private func setThickness(_ sender: NSMenuItem) {
+        guard let t = sender.representedObject as? Int else { return }
+        thickness = CGFloat(t)
+        if let edge = dockEdge {
+            dock(edge)
+        } else {
+            var f = panel.frame
+            if f.width >= f.height { f.size.height = CGFloat(t) } else { f.size.width = CGFloat(t) }
+            panel.setFrame(f, display: true)
+        }
+        exitIdle()
+    }
+
+    @objc private func setFPS(_ sender: NSMenuItem) {
+        guard let f = sender.representedObject as? Int else { return }
+        fps = f
+        applyFPS()
+    }
+
+    @objc private func toggleClickThrough(_ sender: NSMenuItem) {
+        clickThrough.toggle()
+        panel.ignoresMouseEvents = clickThrough
+    }
+
+    @objc private func toggleVisible(_ sender: NSMenuItem) {
+        if panel.isVisible { panel.orderOut(nil) } else { panel.orderFrontRegardless() }
+        updatePaused()
+    }
+}
