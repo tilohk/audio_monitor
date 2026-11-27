@@ -175,6 +175,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var n = 0
         var phase = 0.0, bassPhase = 0.0
         var history = [Float](repeating: 0, count: 64)
+        var seed: UInt32 = 0x1234_5678
+        func noise() -> Float { // cheap LCG in ±0.04, so the generator barely shows up in CPU measurements
+            seed = seed &* 1_664_525 &+ 1_013_904_223
+            return (Float(seed >> 8) / 16_777_216 - 0.5) * 0.08
+        }
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "testsignal", qos: .userInteractive))
         timer.schedule(deadline: .now(), repeating: .microseconds(5_000))
         timer.setEventHandler {
@@ -186,8 +191,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let mid = Float(0.25 * sin(phase) + 0.2 * sin(bassPhase))
                 history[n & 63] = mid
                 let delayed = history[(n - 12) & 63]
-                buffer[2 * i] = mid + Float.random(in: -0.04...0.04)
-                buffer[2 * i + 1] = delayed + Float.random(in: -0.04...0.04)
+                buffer[2 * i] = mid + noise()
+                buffer[2 * i + 1] = delayed + noise()
                 n += 1
             }
             let input = StereoInput(left: buffer, right: buffer + 1, stride: 2, frames: frames)
