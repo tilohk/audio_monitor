@@ -59,7 +59,8 @@ final class Analyzer {
     /// Align the display to a rising zero crossing of the mid signal (stable periodic waveforms).
     var scopeTrigger = true
 
-    private(set) var isSilent = true
+    /// Loudest displayed spectrum band (dB incl. tilt); floor when the spectrum is hidden.
+    private(set) var bandsMax = floorDb
 
     init(ring: RingBuffer) {
         self.ring = ring
@@ -105,12 +106,11 @@ final class Analyzer {
         updateMeters(dt: dt, now: now)
         bandCount = min(wanted, Self.maxBands)
         spectrogramRows = min(rows, Self.maxSpectrogramRows)
-        var bandsMax = Self.floorDb
+        bandsMax = Self.floorDb
         if (bandCount > 0 || spectrogramRows > 0) && computePowerSpectrum() {
             if bandCount > 0 { bandsMax = updateSpectrum(dt: dt) }
             if spectrogramRows > 0 { updateSpectrogramColumn() }
         }
-        isSilent = max(peak.x, peak.y) < -100 && max(hold.x, hold.y) < -100 && bandsMax < -100
     }
 
     // MARK: Meters

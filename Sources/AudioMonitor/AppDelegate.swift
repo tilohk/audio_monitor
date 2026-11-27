@@ -79,6 +79,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         renderer.showSpectrogram = flag("showSpectrogram", default: false)
         renderer.showOscilloscope = flag("showOscilloscope", default: false)
         renderer.showWaveform = flag("showWaveform", default: false)
+        renderer.showCPU = flag("showCPU", default: false)
         renderer.waveformColored = flag("waveformColored")
         if defaults.object(forKey: "waveformSeconds") != nil { renderer.waveform.seconds = defaults.double(forKey: "waveformSeconds") }
         renderer.scopeStereo = flag("scopeStereo", default: false)
@@ -144,9 +145,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                 }
                 let sideToMid = side > 0 && mid > 0 ? 10 * log10f(side / mid) : -999
-                let extra = String(format: "fmt=%@ layout=%d side/mid=%.1fdB maxLRdiff=%.5f ",
+                let extra = String(format: "fmt=%@ layout=%d side/mid=%.1fdB maxLRdiff=%.5f cpuShown=%.1f%% ",
                                    self.capture.formatDescription, self.capture.lastLayout.load(ordering: .relaxed),
-                                   sideToMid, maxDiff)
+                                   sideToMid, maxDiff, self.renderer.cpuPercent)
                 handle?.write(extra.data(using: .utf8)!)
                 let line = String(format: "status=%@ frames=%ld peak=%.4f rmsL=%.1f M=%.1f S=%.1f I=%.1f corr=%.2f paused=%d\n",
                                   self.capture.status, self.ring.framesWritten, self.ring.currentPeak(),
@@ -232,9 +233,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !isIdle else { return }
         isIdle = true
         updatePaused()
+        // The CPU readout would otherwise freeze at its last playing value: measure the paused
+        // state for 1.5 s, then draw a single frame to show it.
+        if renderer.showCPU {
+            renderer.restartCPUMeasurement()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self, self.isIdle, self.panel.isVisible else { return }
+                self.meterView.draw()
+            }
+        }
         let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
             guard let self else { return }
-            if self.ring.currentPeak() > 1e-5 { self.exitIdle() }
+            // Same thresholds as entering idle, so it cannot flip back and forth.
+            if self.ring.currentPeak() > Renderer.wakePeak || self.loudness.momentary > Renderer.silenceLufs {
+                self.exitIdle()
+            }
         }
         timer.tolerance = 0.05
         RunLoop.main.add(timer, forMode: .common)
@@ -302,6 +315,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item("Loudness (LUFS)", #selector(toggleSection(_:)), "showLoudness", checked: renderer.showLoudness))
         menu.addItem(item("Goniometer", #selector(toggleSection(_:)), "showGoniometer", checked: renderer.showGoniometer))
         menu.addItem(item("Correlation", #selector(toggleSection(_:)), "showCorrelation", checked: renderer.showCorrelation))
+        menu.addItem(item("CPU Usage", #selector(toggleSection(_:)), "showCPU", checked: renderer.showCPU))
         menu.addItem(.separator())
         menu.addItem(item("Meter dB Scale", #selector(toggleMeterScale(_:)), nil, checked: renderer.showMeterScale))
         menu.addItem(item("Auto Gain (Goniometer, Oscilloscope)", #selector(toggleAutoGain(_:)), nil,
@@ -398,7 +412,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private static let sections: [(key: String, path: ReferenceWritableKeyPath<Renderer, Bool>)] = [
         ("showMeters", \.showMeters), ("showSpectrum", \.showSpectrum), ("showSpectrogram", \.showSpectrogram),
         ("showWaveform", \.showWaveform), ("showOscilloscope", \.showOscilloscope), ("showLoudness", \.showLoudness),
-        ("showGoniometer", \.showGoniometer), ("showCorrelation", \.showCorrelation),
+        ("showGoniometer", \.showGoniometer), ("showCorrelation", \.showCorrelation), ("showCPU", \.showCPU),
     ]
 
     @objc private func toggleSection(_ sender: NSMenuItem) {

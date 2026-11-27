@@ -5,7 +5,7 @@ import Metal
 /// A tiny ASCII glyph atlas rendered once with CoreText into an 8-bit texture.
 /// Text is then drawn as ordinary instanced quads in the same draw call as everything else.
 final class GlyphAtlas {
-    static let characters = "0123456789.-+ LUFSMIRdBkHzinfms:"
+    static let characters = "0123456789.-+ LUFSMIRCPdBkHzinfms:%"
 
     let texture: MTLTexture
     /// Per ASCII code: texture rect (u0, vTop, u1, vBottom); zero width if missing.

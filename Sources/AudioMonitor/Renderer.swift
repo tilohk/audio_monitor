@@ -123,6 +123,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     var showSpectrogram = false
     var showOscilloscope = false
     var showWaveform = false
+    /// Small readout of this app's own CPU usage (percent of one core, like Activity Monitor).
+    var showCPU = false
     /// Color waveform history columns by their low / mid / high energy split.
     var waveformColored = true
     let waveform = WaveformHistory()
@@ -146,6 +148,11 @@ final class Renderer: NSObject, MTKViewDelegate {
     let spectrumMaxDb: Float = 0
     let loudnessMinLufs: Float = -48
 
+    /// Below this (EBU R128 absolute gate) a signal counts as silence.
+    static let silenceLufs = -70.0
+    /// Sample peak that wakes the view: the bottom of the meter scale (-60 dBFS).
+    static let wakePeak: Float = 0.001
+
     // Static so the per-frame code never allocates.
     private static let gridFrequencies: [(Float, Bool)] = [(50, false), (100, true), (200, false), (500, false),
                                                            (1000, true), (2000, false), (5000, false), (10000, true)]
@@ -165,6 +172,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let goniometerPoints = 1536
     private var goniometerGain: Float = 1
     private var scopeGain: Float = 1
+    private(set) var cpuPercent: Float = 0
+    private var cpuLastWall: Double = 0
+    private var cpuLastTime: Double = 0
     // Spectrogram: ring of columns in a texture; one tiny column upload per new column.
     private let spectrogramWidth = 1024
     private let spectrogramHeight = 512
@@ -289,10 +299,20 @@ final class Renderer: NSObject, MTKViewDelegate {
         let showStereo = showGoniometer || showCorrelation
         let stereoIsFlex = showStereo && !hasSpectral && !showM && !showL
         let corrH = 5 * s
+        var cpu: SIMD4<Float>?
+        var stereoArea = SIMD4(pad, pad, W - 2 * pad, H - 2 * pad)
 
         if horizontal {
             let inner = H - 2 * pad
             var right = W - pad
+            var left = pad
+            if showCPU { // fixed at the left end
+                let rowsH = min(inner, 28 * s)
+                let cw = cpuTextWidth(height: inner >= 26 * s ? rowsH / 2 : min(inner, 14 * s), twoRows: inner >= 26 * s)
+                cpu = SIMD4(left, pad + (inner - rowsH) / 2, cw, rowsH)
+                left += cw + pad
+                stereoArea = SIMD4(left, pad, W - pad - left, inner)
+            }
             if showM && hasSpectral {
                 let mw = 26 * s + (showMeterScale ? meterScaleColumnWidth(s) : 0)
                 meter = (SIMD4(right - mw, pad, mw, inner), false)
@@ -308,7 +328,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 }
                 loudText = SIMD4(right - textW, pad + (inner - rowH * Float(rows)) / 2, textW, rowH * Float(rows))
                 right -= textW + pad
-                if loudBarIsFlex { loudBar = (SIMD4(pad, pad, right - pad, inner), true) }
+                if loudBarIsFlex { loudBar = (SIMD4(left, pad, right - left, inner), true) }
             }
             if showStereo && !stereoIsFlex {
                 if showGoniometer {
@@ -323,12 +343,19 @@ final class Renderer: NSObject, MTKViewDelegate {
                     right -= cw + pad
                 }
             }
-            let flex = SIMD4(pad, pad, right - pad, inner)
+            let flex = SIMD4(left, pad, right - left, inner)
             if hasSpectral { (spec, sgram, scope, wave) = splitFlex(flex, horizontal: true, pad: pad) }
             else if showM { meter = (flex, true) }
         } else {
             let inner = W - 2 * pad
             var bottom = pad
+            var top = H - pad
+            if showCPU { // fixed at the top, one row
+                let ch = min(14 * s, inner / (cpuTextWidth(height: 1, twoRows: false)))
+                cpu = SIMD4(pad, top - ch, inner, ch)
+                top -= ch + pad
+                stereoArea = SIMD4(pad, pad, inner, top - pad)
+            }
             if showM && hasSpectral {
                 let mh = max(90 * s, H * 0.25)
                 meter = (SIMD4(pad, bottom, inner, mh), false)
@@ -343,7 +370,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 }
                 loudText = SIMD4(pad, bottom, inner, rowH * 3)
                 bottom += rowH * 3 + pad
-                if loudBarIsFlex { loudBar = (SIMD4(pad, bottom, inner, H - pad - bottom), false) }
+                if loudBarIsFlex { loudBar = (SIMD4(pad, bottom, inner, top - bottom), false) }
             }
             if showStereo && !stereoIsFlex {
                 if showCorrelation {
@@ -355,12 +382,12 @@ final class Renderer: NSObject, MTKViewDelegate {
                     bottom += inner + pad
                 }
             }
-            let flex = SIMD4(pad, bottom, inner, H - pad - bottom)
+            let flex = SIMD4(pad, bottom, inner, top - bottom)
             if hasSpectral { (spec, sgram, scope, wave) = splitFlex(flex, horizontal: false, pad: pad) }
             else if showM { meter = (flex, false) }
         }
         if stereoIsFlex { // only the stereo section is visible: largest square, correlation below it
-            let area = SIMD4(pad, pad, W - 2 * pad, H - 2 * pad)
+            let area = stereoArea
             let corrSpace = showCorrelation ? corrH + 3 * s : 0
             let side = showGoniometer ? min(area.z, area.w - corrSpace) : min(area.z, 160 * s)
             let x = area.x + (area.z - side) / 2
@@ -390,6 +417,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         if let (r, alongX) = meter { drawMeters(&w, r, levelAlongX: alongX, s: s) }
         if let (r, alongX) = loudBar { drawLoudnessBar(&w, r, alongX: alongX, s: s) }
         if let loudText { drawLoudnessText(&w, loudText, rows: rows, rowHeight: rowH) }
+        if let cpu {
+            updateCPU(now: now)
+            drawCPU(&w, cpu, twoRows: horizontal && H - 2 * pad >= 26 * s)
+        }
         if let gonio, gonio.z >= 16 * s { drawGoniometer(&w, gonio, s: s, dt: dt) }
         if let corr { drawCorrelation(&w, corr, s: s) }
 
@@ -413,7 +444,13 @@ final class Renderer: NSObject, MTKViewDelegate {
         if let drawable { cb.present(drawable) }
         cb.commit()
 
-        let silent = analyzer.isSilent && (!showL || loudness.shortTerm < -70)
+        // "Silent" = nothing visible is left and nothing audible is playing. DAWs often send a tiny
+        // DC offset or noise floor (~-80 dBFS) while stopped; that must not keep us rendering.
+        let silent = max(analyzer.peak.x, analyzer.peak.y) < meterMinDb
+            && max(analyzer.hold.x, analyzer.hold.y) < meterMinDb
+            && analyzer.bandsMax < spectrumMinDb
+            && loudness.momentary < Self.silenceLufs
+            && (!showL || loudness.shortTerm < Self.silenceLufs)
         if silent {
             if let since = silentSince {
                 if now - since > 1.0 { silentSince = nil; onIdle?() }
@@ -609,6 +646,81 @@ final class Renderer: NSObject, MTKViewDelegate {
             if horizontal { drawText(&w, text, x: r.x + 2 * s, y: r.y + p - labelH * 0.5, height: labelH, color: Palette.label) }
             else { drawText(&w, text, x: r.x + p + 2 * s, y: r.y + s, height: labelH, color: Palette.label) }
         }
+        drawSettingLabel(&w, r, value: Int(spectrogramSeconds.rounded()), unit: " s", s: s)
+    }
+
+    // MARK: CPU
+
+    /// Own CPU time (user + system, all threads incl. the audio IO thread) per wall second, once a second.
+    private static func processCPUTime() -> Double {
+        var usage = rusage()
+        getrusage(RUSAGE_SELF, &usage)
+        return Double(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec)
+            + Double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1_000_000
+    }
+
+    /// Starts a fresh measurement window now, e.g. when rendering pauses, so the next reading
+    /// reflects only what happens from here on.
+    func restartCPUMeasurement() {
+        cpuLastWall = CACurrentMediaTime()
+        cpuLastTime = Self.processCPUTime()
+    }
+
+    private func updateCPU(now: Double) {
+        let cpuTime = Self.processCPUTime()
+        if cpuLastWall == 0 {
+            cpuLastWall = now; cpuLastTime = cpuTime
+        } else if now - cpuLastWall >= 1 {
+            cpuPercent = Float((cpuTime - cpuLastTime) / (now - cpuLastWall) * 100)
+            cpuLastWall = now; cpuLastTime = cpuTime
+        }
+    }
+
+    /// Width for "CPU" + "100.0%" (one row) or the wider of the two (two rows) at `height`.
+    private func cpuTextWidth(height: Float, twoRows: Bool) -> Float {
+        let label: StaticString = "CPU", value: StaticString = "99.9%"
+        let lw = label.withUTF8Buffer { atlas.width($0, height: height) }
+        let vw = value.withUTF8Buffer { atlas.width($0, height: height) }
+        return twoRows ? max(lw, vw) : lw + vw + height * 0.35
+    }
+
+    private func drawCPU(_ w: inout QuadWriter, _ r: SIMD4<Float>, twoRows: Bool) {
+        var n = 0
+        let tenths = Int((cpuPercent * 10).rounded())
+        let whole = tenths / 10
+        if whole >= 100 { scratch[n] = UInt8(ascii: "0") + UInt8(whole / 100 % 10); n += 1 }
+        if whole >= 10 { scratch[n] = UInt8(ascii: "0") + UInt8(whole / 10 % 10); n += 1 }
+        scratch[n] = UInt8(ascii: "0") + UInt8(whole % 10); n += 1
+        if whole < 100 { scratch[n] = UInt8(ascii: "."); n += 1; scratch[n] = UInt8(ascii: "0") + UInt8(tenths % 10); n += 1 }
+        scratch[n] = UInt8(ascii: "%"); n += 1
+        let h = twoRows ? r.w / 2 : r.w
+        let label: StaticString = "CPU"
+        drawText(&w, label, x: r.x, y: r.y + r.w - h, height: h, color: Palette.label)
+        scratch.withUnsafeBufferPointer { b in
+            let text = UnsafeBufferPointer(rebasing: b[0..<n])
+            let tw = atlas.width(text, height: h)
+            if twoRows { drawText(&w, text, x: r.x, y: r.y, height: h, color: Palette.text) }
+            else { drawText(&w, text, x: r.x + r.z - tw, y: r.y, height: h, color: Palette.text) }
+        }
+    }
+
+    // MARK: Setting labels
+
+
+    /// Small corner label showing a view's time setting, e.g. "20 ms" or "10 s" (top-right).
+    private func drawSettingLabel(_ w: inout QuadWriter, _ r: SIMD4<Float>, value: Int, unit: StaticString, s: Float) {
+        let labelH = 11 * s
+        guard min(r.z, r.w) >= 26 * s else { return }
+        var n = 0
+        if value >= 100 { scratch[n] = UInt8(ascii: "0") + UInt8(value / 100 % 10); n += 1 }
+        if value >= 10 { scratch[n] = UInt8(ascii: "0") + UInt8(value / 10 % 10); n += 1 }
+        scratch[n] = UInt8(ascii: "0") + UInt8(value % 10); n += 1
+        unit.withUTF8Buffer { for c in $0 { scratch[n] = c; n += 1 } }
+        scratch.withUnsafeBufferPointer { b in
+            let text = UnsafeBufferPointer(rebasing: b[0..<n])
+            let tw = atlas.width(text, height: labelH)
+            drawText(&w, text, x: r.x + r.z - tw - 3 * s, y: r.y + r.w - labelH - s, height: labelH, color: Palette.label)
+        }
     }
 
     // MARK: Waveform history
@@ -652,6 +764,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 w.add(r.x + half - inner, r.y + t, inner * 2, colSize, SIMD4(rgb.x, rgb.y, rgb.z, 1))
             }
         }
+        drawSettingLabel(&w, r, value: Int(waveform.seconds.rounded()), unit: " s", s: s)
     }
 
     // MARK: Oscilloscope
@@ -726,19 +839,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
         }
 
-        // Time window label in the corner.
-        guard ampExtent >= 26 * s else { return }
-        var n = 0
-        let ms = Int(scopeWindowMs.rounded())
-        if ms >= 100 { scratch[n] = UInt8(ascii: "0") + UInt8(ms / 100 % 10); n += 1 }
-        if ms >= 10 { scratch[n] = UInt8(ascii: "0") + UInt8(ms / 10 % 10); n += 1 }
-        scratch[n] = UInt8(ascii: "0") + UInt8(ms % 10); n += 1
-        for c in " ms".utf8 { scratch[n] = c; n += 1 }
-        let labelH = 11 * s
-        scratch.withUnsafeBufferPointer { b in
-            let text = UnsafeBufferPointer(rebasing: b[0..<n])
-            drawText(&w, text, x: r.x + 3 * s, y: r.y + r.w - labelH - s, height: labelH, color: Palette.label)
-        }
+        drawSettingLabel(&w, r, value: Int(scopeWindowMs.rounded()), unit: " ms", s: s)
     }
 
     // MARK: Stereo
