@@ -1,6 +1,6 @@
 import Foundation
 
-/// `AudioMonitor --selftest`: checks the loudness engine against EBU Tech 3341 reference cases
+/// `audio_monitor --selftest`: checks the loudness engine against EBU Tech 3341 reference cases
 /// using synthetic 1 kHz sines. Exits non-zero on failure.
 enum SelfTest {
     static func run() -> Int32 {

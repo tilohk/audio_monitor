@@ -41,7 +41,7 @@ final class MeterView: MTKView {
         b.layer?.backgroundColor = NSColor(white: 0.22, alpha: 0.9).cgColor
         b.layer?.cornerRadius = 15
         b.frame = NSRect(x: 12, y: 12, width: 30, height: 30)
-        b.toolTip = "AudioMonitor Settings (or right-click anywhere)"
+        b.toolTip = "audio_monitor Settings (or right-click anywhere)"
         b.alphaValue = 0
         b.isHidden = true
         addSubview(b)
@@ -132,7 +132,7 @@ final class MeterWindow: NSWindow {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 700),
                    styleMask: [.titled, .closable, .miniaturizable, .resizable],
                    backing: .buffered, defer: false)
-        title = "AudioMonitor"
+        title = "audio_monitor"
         appearance = NSAppearance(named: .darkAqua)
         backgroundColor = NSColor(red: 0.055, green: 0.058, blue: 0.066, alpha: 1)
         collectionBehavior = [.fullScreenPrimary]

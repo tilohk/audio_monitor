@@ -119,7 +119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
         menu.delegate = self
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem.button?.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: "AudioMonitor")
+        statusItem.button?.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: "audio_monitor")
         statusItem.menu = menu
 
         for w in [panel as NSWindow, window as NSWindow] {
@@ -604,7 +604,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         menu.addItem(clickItem)
         menu.addItem(item(host.isVisible ? "Hide Meter" : "Show Meter", #selector(toggleVisible(_:)), nil))
         menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "Quit AudioMonitor", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        menu.addItem(NSMenuItem(title: "Quit audio_monitor", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
     }
 
     private func header(_ title: String) -> NSMenuItem {

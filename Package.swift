@@ -2,12 +2,12 @@
 import PackageDescription
 
 let package = Package(
-    name: "AudioMonitor",
+    name: "audio_monitor",
     platforms: [.macOS(.v26)],
     targets: [
         .executableTarget(
-            name: "AudioMonitor",
-            path: "Sources/AudioMonitor",
+            name: "audio_monitor",
+            path: "Sources/audio_monitor",
             swiftSettings: [.unsafeFlags(["-Ounchecked", "-wmo"])],
             linkerSettings: [
                 .linkedFramework("CoreAudio"),

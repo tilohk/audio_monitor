@@ -91,7 +91,7 @@ final class AudioCapture {
             description = CATapDescription(stereoGlobalTapButExcludeProcesses: own)
         }
         description.uuid = UUID()
-        description.name = "AudioMonitor Tap"
+        description.name = "audio_monitor Tap"
         description.isPrivate = true
         description.muteBehavior = .unmuted
 
@@ -101,7 +101,7 @@ final class AudioCapture {
 
         let outputUID = try Self.defaultOutputDeviceUID()
         let aggregate: [String: Any] = [
-            kAudioAggregateDeviceNameKey: "AudioMonitor",
+            kAudioAggregateDeviceNameKey: "audio_monitor",
             kAudioAggregateDeviceUIDKey: UUID().uuidString,
             kAudioAggregateDeviceMainSubDeviceKey: outputUID,
             kAudioAggregateDeviceIsPrivateKey: true,

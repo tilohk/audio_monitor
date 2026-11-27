@@ -1,14 +1,14 @@
-# AudioMonitor
+# audio_monitor
 
 A lightweight audio meter bar for macOS that stays on top of your DAW. It docks as a thin horizontal or vertical strip at a screen edge, or runs as a dashboard window or full screen (e.g. on a second monitor), and shows levels, loudness, spectrum and stereo image of what Ableton Live is playing.
 
-![AudioMonitor in window mode with the dashboard layout](docs/dashboard.png)
+![audio_monitor in window mode with the dashboard layout](docs/dashboard.png)
 
 *Window / full-screen dashboard, e.g. on a second monitor. Below: the same views as a bar docked at a screen edge.*
 
-![AudioMonitor as a docked bar](docs/bar.png)
+![audio_monitor as a docked bar](docs/bar.png)
 
-It was built as a personal alternative to [MiniMeters](https://minimeters.app/), whose *Default Output Capture* is unreliable on macOS Tahoe. Instead of capturing the output device, AudioMonitor taps the Ableton Live process directly with a Core Audio process tap. The focus is on low CPU use and low latency.
+It was built as a personal alternative to [MiniMeters](https://minimeters.app/), whose *Default Output Capture* is unreliable on macOS Tahoe. Instead of capturing the output device, audio_monitor taps the Ableton Live process directly with a Core Audio process tap. The focus is on low CPU use and low latency.
 
 ## Features
 
@@ -39,7 +39,7 @@ Everything is configured from the right-click menu on the bar or from the menu b
 ```
 
 ```bash
-open build/AudioMonitor.app
+open build/audio_monitor.app
 ```
 
 On first launch macOS asks for permission to capture audio (*System Settings → Privacy & Security → Screen & System Audio Recording*). The bar shows *Waiting for Ableton Live…* until Live is running.
@@ -83,8 +83,8 @@ These switches help when working on the app:
 
 | Command | Effect |
 |---|---|
-| `build/AudioMonitor.app/Contents/MacOS/AudioMonitor --selftest` | Runs the EBU Tech 3341 loudness cases and correlation tests, then exits |
-| `AM_TESTSIGNAL=1 build/AudioMonitor.app/Contents/MacOS/AudioMonitor` | Feeds a synthetic sweep plus bass tone instead of capturing audio |
+| `build/audio_monitor.app/Contents/MacOS/audio_monitor --selftest` | Runs the EBU Tech 3341 loudness cases and correlation tests, then exits |
+| `AM_TESTSIGNAL=1 build/audio_monitor.app/Contents/MacOS/audio_monitor` | Feeds a synthetic sweep plus bass tone instead of capturing audio |
 | `AM_DEBUG=/tmp/am.log …` | Writes one status line per second (capture state, levels, loudness) |
 | `AM_SNAPSHOT=/tmp/shots …` | Renders several layouts offscreen to PNG files after 4 s |
 
