@@ -331,7 +331,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             ("h-scope", 1600, 112, ["showOscilloscope", "showMeters"], false),
             ("h-waveform", 1600, 112, ["showWaveform", "showMeters"], false),
             ("v-all", 260, 2000, all, false),
-            ("window-all", 2400, 1400, all, true),
+            // No CPU readout: offscreen snapshot rendering runs flat out and would show a meaningless value.
+            ("window-all", 2400, 1400, all.subtracting(["showCPU"]), true),
             ("window-stereo", 1200, 900, ["showMeters", "showLoudness", "showGoniometer", "showCorrelation"], true),
         ]
         for (name, w, h, on, dashboard) in shots {

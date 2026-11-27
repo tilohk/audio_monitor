@@ -1,8 +1,12 @@
 # AudioMonitor
 
-A lightweight audio meter bar for macOS that stays on top of your DAW. It docks as a thin horizontal or vertical strip at a screen edge and shows levels, loudness, spectrum and stereo image of what Ableton Live is playing.
+A lightweight audio meter bar for macOS that stays on top of your DAW. It docks as a thin horizontal or vertical strip at a screen edge, or runs as a dashboard window or full screen (e.g. on a second monitor), and shows levels, loudness, spectrum and stereo image of what Ableton Live is playing.
 
-![AudioMonitor with all views enabled](docs/screenshot.png)
+![AudioMonitor in window mode with the dashboard layout](docs/dashboard.png)
+
+*Window / full-screen dashboard, e.g. on a second monitor. Below: the same views as a bar docked at a screen edge.*
+
+![AudioMonitor as a docked bar](docs/bar.png)
 
 It was built as a personal alternative to [MiniMeters](https://minimeters.app/), whose *Default Output Capture* is unreliable on macOS Tahoe. Instead of capturing the output device, AudioMonitor taps the Ableton Live process directly with a Core Audio process tap. The focus is on low CPU use and low latency.
 
