@@ -35,7 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         set { defaults.set(newValue, forKey: "loudnessTarget") }
     }
     private var fps: Int {
-        get { let v = defaults.integer(forKey: "fps"); return v == 0 ? 60 : v }
+        get { let v = defaults.integer(forKey: "fps"); return v == 0 ? 30 : v }
         set { defaults.set(newValue, forKey: "fps") }
     }
     /// Bar thickness choices in points (first one is the default).
