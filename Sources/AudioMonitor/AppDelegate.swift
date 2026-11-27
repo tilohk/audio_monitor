@@ -38,8 +38,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         get { let v = defaults.integer(forKey: "fps"); return v == 0 ? 60 : v }
         set { defaults.set(newValue, forKey: "fps") }
     }
+    /// Bar thickness choices in points (first one is the default).
+    private static let thicknessSteps: [CGFloat] = [48, 96, 128, 164, 200]
     private var thickness: CGFloat {
-        get { let v = defaults.double(forKey: "thickness"); return v == 0 ? 56 : v }
+        get { let v = defaults.double(forKey: "thickness"); return v == 0 ? Self.thicknessSteps[0] : v }
         set { defaults.set(Double(newValue), forKey: "thickness") }
     }
     private var dockEdge: DockEdge? {
@@ -75,6 +77,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         renderer.showMeterScale = flag("showMeterScale")
         renderer.showGoniometer = flag("showGoniometer")
         renderer.showSpectrogram = flag("showSpectrogram", default: false)
+        renderer.showOscilloscope = flag("showOscilloscope", default: false)
+        renderer.scopeStereo = flag("scopeStereo", default: false)
+        analyzer.scopeTrigger = flag("scopeTrigger")
+        if defaults.object(forKey: "scopeWindowMs") != nil { renderer.scopeWindowMs = Float(defaults.double(forKey: "scopeWindowMs")) }
         renderer.spectrogramSeconds = Float(defaults.object(forKey: "spectrogramSeconds") == nil ? 10 : defaults.double(forKey: "spectrogramSeconds"))
         renderer.showCorrelation = flag("showCorrelation")
         renderer.goniometerAutoGain = flag("goniometerAutoGain")
@@ -126,6 +132,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let handle = FileHandle(forWritingAtPath: path)
             Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                 guard let self else { return }
+                // Side vs mid energy and the largest L-R difference over the last 300 ms.
+                var mid: Float = 0, side: Float = 0, maxDiff: Float = 0
+                self.ring.withLatest(frames: 14_400) { p, n in
+                    for i in 0..<n {
+                        let l = p[2 * i], r = p[2 * i + 1]
+                        mid += (l + r) * (l + r); side += (l - r) * (l - r); maxDiff = max(maxDiff, abs(l - r))
+                    }
+                }
+                let sideToMid = side > 0 && mid > 0 ? 10 * log10f(side / mid) : -999
+                let extra = String(format: "fmt=%@ layout=%d side/mid=%.1fdB maxLRdiff=%.5f ",
+                                   self.capture.formatDescription, self.capture.lastLayout.load(ordering: .relaxed),
+                                   sideToMid, maxDiff)
+                handle?.write(extra.data(using: .utf8)!)
                 let line = String(format: "status=%@ frames=%ld peak=%.4f rmsL=%.1f M=%.1f S=%.1f I=%.1f corr=%.2f paused=%d\n",
                                   self.capture.status, self.ring.framesWritten, self.ring.currentPeak(),
                                   self.analyzer.rms.x, self.loudness.momentary, self.loudness.shortTerm,
@@ -176,20 +195,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func writeSnapshots(to dir: String) {
-        let saved = (renderer.showMeters, renderer.showSpectrum, renderer.showSpectrogram, renderer.showLoudness,
-                     renderer.showGoniometer, renderer.showCorrelation)
-        func set(_ m: Bool, _ sp: Bool, _ sg: Bool, _ l: Bool, _ g: Bool, _ c: Bool) {
-            renderer.showMeters = m; renderer.showSpectrum = sp; renderer.showSpectrogram = sg
-            renderer.showLoudness = l; renderer.showGoniometer = g; renderer.showCorrelation = c
-        }
-        let shots: [(String, Int, Int, (Bool, Bool, Bool, Bool, Bool, Bool))] = [
-            ("h-all", 2400, 144, (true, true, true, true, true, true)),
-            ("h-default", 2400, 112, (true, true, false, true, true, true)),
-            ("h-spectrogram", 1600, 112, (false, false, true, false, false, false)),
-            ("v-all", 260, 1800, (true, true, true, true, true, true)),
+        let renderer: Renderer = self.renderer
+        let saved = Self.sections.map { renderer[keyPath: $0.path] }
+        let all = Set(Self.sections.map(\.key))
+        let shots: [(String, Int, Int, Set<String>)] = [
+            ("h-all", 2800, 144, all),
+            ("h-default", 2400, 112, all.subtracting(["showSpectrogram", "showOscilloscope"])),
+            ("h-scope", 1600, 112, ["showOscilloscope", "showMeters"]),
+            ("v-all", 260, 2000, all),
         ]
-        for (name, w, h, f) in shots {
-            set(f.0, f.1, f.2, f.3, f.4, f.5)
+        for (name, w, h, on) in shots {
+            for section in Self.sections { renderer[keyPath: section.path] = on.contains(section.key) }
             // A few frames so smoothing, auto gain and the spectrogram history settle.
             for _ in 0..<90 { _ = renderer.snapshot(width: w, height: h, scale: 2); usleep(16_000) }
             guard let image = renderer.snapshot(width: w, height: h, scale: 2),
@@ -198,7 +214,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             CGImageDestinationAddImage(dest, image, nil)
             CGImageDestinationFinalize(dest)
         }
-        set(saved.0, saved.1, saved.2, saved.3, saved.4, saved.5)
+        for (section, value) in zip(Self.sections, saved) { renderer[keyPath: section.path] = value }
         FileManager.default.createFile(atPath: "\(dir)/done", contents: nil)
     }
 
@@ -277,12 +293,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item("Level Meters", #selector(toggleSection(_:)), "showMeters", checked: renderer.showMeters))
         menu.addItem(item("Spectrum", #selector(toggleSection(_:)), "showSpectrum", checked: renderer.showSpectrum))
         menu.addItem(item("Spectrogram", #selector(toggleSection(_:)), "showSpectrogram", checked: renderer.showSpectrogram))
+        menu.addItem(item("Oscilloscope", #selector(toggleSection(_:)), "showOscilloscope", checked: renderer.showOscilloscope))
         menu.addItem(item("Loudness (LUFS)", #selector(toggleSection(_:)), "showLoudness", checked: renderer.showLoudness))
         menu.addItem(item("Goniometer", #selector(toggleSection(_:)), "showGoniometer", checked: renderer.showGoniometer))
         menu.addItem(item("Correlation", #selector(toggleSection(_:)), "showCorrelation", checked: renderer.showCorrelation))
         menu.addItem(.separator())
         menu.addItem(item("Meter dB Scale", #selector(toggleMeterScale(_:)), nil, checked: renderer.showMeterScale))
-        menu.addItem(item("Goniometer Auto Gain", #selector(toggleAutoGain(_:)), nil, checked: renderer.goniometerAutoGain))
+        menu.addItem(item("Auto Gain (Goniometer, Oscilloscope)", #selector(toggleAutoGain(_:)), nil,
+                          checked: renderer.goniometerAutoGain))
+        let scopeMenu = NSMenu()
+        for ms in [5, 10, 20, 50, 100] {
+            scopeMenu.addItem(item("\(ms) ms", #selector(setScopeWindow(_:)), ms, checked: Int(renderer.scopeWindowMs) == ms))
+        }
+        scopeMenu.addItem(.separator())
+        scopeMenu.addItem(item("Trigger (rising zero crossing)", #selector(toggleScopeTrigger(_:)), nil, checked: analyzer.scopeTrigger))
+        scopeMenu.addItem(item("Mid (L+R)", #selector(setScopeStereo(_:)), false, checked: !renderer.scopeStereo))
+        scopeMenu.addItem(item("L / R Overlay", #selector(setScopeStereo(_:)), true, checked: renderer.scopeStereo))
+        menu.addItem(submenu("Oscilloscope", scopeMenu))
         let speedMenu = NSMenu()
         for sec in [5, 10, 20, 30] {
             speedMenu.addItem(item("\(sec) s", #selector(setSpectrogramSeconds(_:)), sec,
@@ -311,8 +338,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(submenu("Dock", dockMenu))
 
         let thicknessMenu = NSMenu()
-        for t in [24, 32, 48, 56, 72, 96, 128] {
-            thicknessMenu.addItem(item("\(t) pt", #selector(setThickness(_:)), t, checked: Int(thickness) == t))
+        for t in Self.thicknessSteps {
+            thicknessMenu.addItem(item("\(Int(t)) pt", #selector(setThickness(_:)), Int(t), checked: thickness == t))
         }
         menu.addItem(submenu("Thickness", thicknessMenu))
 
@@ -354,31 +381,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         capture.start()
     }
 
+    /// Every view that can be shown or hidden, with its UserDefaults key.
+    private static let sections: [(key: String, path: ReferenceWritableKeyPath<Renderer, Bool>)] = [
+        ("showMeters", \.showMeters), ("showSpectrum", \.showSpectrum), ("showSpectrogram", \.showSpectrogram),
+        ("showOscilloscope", \.showOscilloscope), ("showLoudness", \.showLoudness),
+        ("showGoniometer", \.showGoniometer), ("showCorrelation", \.showCorrelation),
+    ]
+
     @objc private func toggleSection(_ sender: NSMenuItem) {
-        guard let key = sender.representedObject as? String else { return }
-        var meters = renderer.showMeters, spectrum = renderer.showSpectrum, loud = renderer.showLoudness
-        var gonio = renderer.showGoniometer, corr = renderer.showCorrelation, gram = renderer.showSpectrogram
-        switch key {
-        case "showMeters": meters.toggle()
-        case "showSpectrum": spectrum.toggle()
-        case "showGoniometer": gonio.toggle()
-        case "showCorrelation": corr.toggle()
-        case "showSpectrogram": gram.toggle()
-        default: loud.toggle()
+        guard let key = sender.representedObject as? String,
+              let path = Self.sections.first(where: { $0.key == key })?.path else { return }
+        let renderer: Renderer = self.renderer
+        renderer[keyPath: path].toggle()
+        if !Self.sections.contains(where: { renderer[keyPath: $0.path] }) { // keep at least one view
+            renderer[keyPath: path] = true
+            return
         }
-        guard meters || spectrum || loud || gonio || corr || gram else { return } // keep at least one section
-        renderer.showMeters = meters
-        renderer.showSpectrum = spectrum
-        renderer.showLoudness = loud
-        renderer.showGoniometer = gonio
-        renderer.showCorrelation = corr
-        renderer.showSpectrogram = gram
-        defaults.set(gram, forKey: "showSpectrogram")
-        defaults.set(meters, forKey: "showMeters")
-        defaults.set(spectrum, forKey: "showSpectrum")
-        defaults.set(loud, forKey: "showLoudness")
-        defaults.set(gonio, forKey: "showGoniometer")
-        defaults.set(corr, forKey: "showCorrelation")
+        defaults.set(renderer[keyPath: path], forKey: key)
         exitIdle()
     }
 
@@ -386,6 +405,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         renderer.showMeterScale.toggle()
         defaults.set(renderer.showMeterScale, forKey: "showMeterScale")
         exitIdle()
+    }
+
+    @objc private func setScopeWindow(_ sender: NSMenuItem) {
+        guard let ms = sender.representedObject as? Int else { return }
+        renderer.scopeWindowMs = Float(ms)
+        defaults.set(Double(ms), forKey: "scopeWindowMs")
+    }
+
+    @objc private func toggleScopeTrigger(_ sender: NSMenuItem) {
+        analyzer.scopeTrigger.toggle()
+        defaults.set(analyzer.scopeTrigger, forKey: "scopeTrigger")
+    }
+
+    @objc private func setScopeStereo(_ sender: NSMenuItem) {
+        guard let stereo = sender.representedObject as? Bool else { return }
+        renderer.scopeStereo = stereo
+        defaults.set(stereo, forKey: "scopeStereo")
     }
 
     @objc private func setSpectrogramSeconds(_ sender: NSMenuItem) {

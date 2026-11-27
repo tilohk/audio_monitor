@@ -50,6 +50,15 @@ final class Analyzer {
     var spectrogramMinDb: Float = -90
     var spectrogramMaxDb: Float = 0
 
+    // MARK: Oscilloscope state
+    static let maxScopeFrames = 1 << 15
+    /// Contiguous interleaved stereo copy of the latest audio; display starts at `scopeStart`.
+    let scopeBuffer: UnsafeMutablePointer<Float>
+    private(set) var scopeStart = 0
+    private(set) var scopeFrames = 0
+    /// Align the display to a rising zero crossing of the mid signal (stable periodic waveforms).
+    var scopeTrigger = true
+
     private(set) var isSilent = true
 
     init(ring: RingBuffer) {
@@ -65,6 +74,8 @@ final class Analyzer {
         bands.initialize(repeating: Self.floorDb, count: Self.maxBands)
         spectrogramColumn = .allocate(capacity: Self.maxSpectrogramRows)
         spectrogramColumn.initialize(repeating: 0, count: Self.maxSpectrogramRows)
+        scopeBuffer = .allocate(capacity: Self.maxScopeFrames * 2)
+        scopeBuffer.initialize(repeating: 0, count: Self.maxScopeFrames * 2)
         mono.initialize(repeating: 0, count: n)
 
         // Hann window, with the 0.5 of the (L+R)/2 mono downmix folded in.
@@ -79,6 +90,7 @@ final class Analyzer {
         vDSP_destroy_fftsetup(setup)
         [window, mono, re, im, power, bands].forEach { $0.deallocate() }
         spectrogramColumn.deallocate()
+        scopeBuffer.deallocate()
     }
 
     @inline(__always) private func db(_ x: Float) -> Float {
@@ -87,7 +99,9 @@ final class Analyzer {
 
     /// `bandCount`: spectrum bars to compute (0 = spectrum hidden).
     /// `spectrogramRows`: rows of the spectrogram column to compute (0 = spectrogram hidden).
-    func update(dt: Float, now: Double, bandCount wanted: Int, spectrogramRows rows: Int = 0) {
+    /// `scopeFrames`: oscilloscope window in frames (0 = oscilloscope hidden).
+    func update(dt: Float, now: Double, bandCount wanted: Int, spectrogramRows rows: Int = 0, scopeFrames window: Int = 0) {
+        if window > 0 { updateScope(window: window) } else { scopeFrames = 0 }
         updateMeters(dt: dt, now: now)
         bandCount = min(wanted, Self.maxBands)
         spectrogramRows = min(rows, Self.maxSpectrogramRows)
@@ -133,6 +147,41 @@ final class Analyzer {
         let energy = sumL * sumR
         let target: Float = energy > Float(count * count) * 1e-16 ? min(1, max(-1, sumLR / sqrtf(energy))) : 0
         correlation += (target - correlation) * min(1, dt * 10)
+    }
+
+    // MARK: Oscilloscope
+
+    private func updateScope(window requested: Int) {
+        let window = min(requested, Self.maxScopeFrames / 2)
+        // Search back far enough to find a crossing of a 20 Hz wave, but never more than the buffer holds.
+        let search = scopeTrigger ? min(Self.maxScopeFrames - window, max(window, Int(sampleRate / 20))) : 0
+        var copied = 0
+        ring.withLatest(frames: window + search) { p, n in
+            (scopeBuffer + copied * 2).update(from: p, count: n * 2)
+            copied += n
+        }
+        guard copied >= window else { scopeFrames = 0; return } // not enough audio yet
+        scopeFrames = window
+        let latestStart = copied - window
+        scopeStart = latestStart
+        guard scopeTrigger, latestStart > 16 else { return }
+
+        // Peak of the searched region sets a small hysteresis so noise cannot trigger.
+        var peak: Float = 0
+        vDSP_maxmgv(scopeBuffer, 1, &peak, vDSP_Length(copied * 2))
+        let threshold = 0.02 * peak
+        @inline(__always) func mid(_ i: Int) -> Float { scopeBuffer[2 * i] + scopeBuffer[2 * i + 1] }
+
+        // Latest rising zero crossing whose full window still fits before the newest sample.
+        var i = latestStart
+        while i > 16 {
+            if mid(i - 1) < 0 && mid(i) >= 0 {
+                var armed = false
+                for k in (i - 16)..<i where mid(k) < -threshold { armed = true; break }
+                if armed { scopeStart = i; return }
+            }
+            i -= 1
+        }
     }
 
     // MARK: Spectrum

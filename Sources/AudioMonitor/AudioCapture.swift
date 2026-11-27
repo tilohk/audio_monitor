@@ -1,5 +1,6 @@
 import CoreAudio
 import Foundation
+import Synchronization
 
 enum CaptureSource: String, CaseIterable {
     case ableton = "Ableton Live"
@@ -23,6 +24,9 @@ final class AudioCapture {
     var source: CaptureSource = .ableton
     private(set) var sampleRate: Double = 48_000
     private(set) var status = "Idle"
+    /// Debug: tap format and the buffer layout seen in the IO proc.
+    private(set) var formatDescription = "-"
+    let lastLayout = Atomic<Int>(0) // buffers * 10000 + channels of last buffer * 100 + channels of the one before
     /// Called on the main queue whenever status or sample rate changed.
     var onChange: (() -> Void)?
 
@@ -118,6 +122,9 @@ final class AudioCapture {
         var addr = Self.address(kAudioTapPropertyFormat)
         try check(AudioObjectGetPropertyData(tap, &addr, 0, nil, &size, &format), "Reading tap format")
         sampleRate = format.mSampleRate > 0 ? format.mSampleRate : 48_000
+        formatDescription = "\(format.mChannelsPerFrame)ch " +
+            ((format.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0 ? "non-interleaved" : "interleaved") +
+            " \(Int(format.mSampleRate))Hz"
 
         // Small IO buffer = low latency. The IO proc does almost nothing, so this is cheap.
         var frames = ioBufferFrames
@@ -127,10 +134,14 @@ final class AudioCapture {
         loudness.configure(sampleRate: sampleRate) // IO proc not running yet → safe
 
         let ring = self.ring, loudness = self.loudness
+        unowned(unsafe) let owner = self // outlives the IO proc (stop() runs before deinit)
         var procID: AudioDeviceIOProcID?
         try check(AudioDeviceCreateIOProcIDWithBlock(&procID, agg, nil) { _, input, _, _, _ in
-            guard let stereo = StereoInput(UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input)))
-            else { return }
+            let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
+            let n = abl.count
+            owner.lastLayout.store(n * 10000 + (n > 0 ? Int(abl[n - 1].mNumberChannels) * 100 : 0)
+                         + (n > 1 ? Int(abl[n - 2].mNumberChannels) : 0), ordering: .relaxed)
+            guard let stereo = StereoInput(abl) else { return }
             ring.write(stereo)
             loudness.process(stereo)
         }, "Creating IO proc")

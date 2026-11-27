@@ -1,3 +1,4 @@
+import Accelerate
 import MetalKit
 import QuartzCore
 
@@ -105,6 +106,9 @@ private enum Palette {
     static let loudness = SIMD4<Float>(0.30, 0.82, 0.86, 1)
     static let goniometer = SIMD3<Float>(0.45, 0.95, 0.70)
     static let panel = SIMD4<Float>(1, 1, 1, 0.03)
+    static let scopeMid = SIMD4<Float>(0.40, 0.88, 0.95, 1)
+    static let scopeLeft = SIMD4<Float>(0.40, 0.85, 1.00, 0.85)
+    static let scopeRight = SIMD4<Float>(1.00, 0.45, 0.65, 0.75)
 }
 
 final class Renderer: NSObject, MTKViewDelegate {
@@ -117,6 +121,11 @@ final class Renderer: NSObject, MTKViewDelegate {
     var showMeterScale = true
     var showGoniometer = true
     var showSpectrogram = false
+    var showOscilloscope = false
+    /// Oscilloscope time window in milliseconds.
+    var scopeWindowMs: Float = 20
+    /// Overlay L and R instead of drawing the mid signal.
+    var scopeStereo = false
     /// Visible history of the spectrogram in seconds.
     var spectrogramSeconds: Float = 10
     var showCorrelation = true
@@ -137,6 +146,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private static let gridFrequencies: [(Float, Bool)] = [(50, false), (100, true), (200, false), (500, false),
                                                            (1000, true), (2000, false), (5000, false), (10000, true)]
     private static let frequencyLabels: [(Float, StaticString)] = [(100, "100"), (1000, "1k"), (10000, "10k")]
+    private static let scopeGridLevels: [Float] = [-0.5, 0, 0.5]
     private static let meterGridDb: [Float] = [-6, -12, -18, -24, -36, -48]
     /// Meter scale labels in priority order; a label is skipped if it would collide with one already placed.
     private static let meterLabels: [(Float, StaticString)] = [(0, "0"), (-6, "6"), (-12, "12"), (-24, "24"),
@@ -146,10 +156,11 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
     private let atlas: GlyphAtlas
-    private let maxQuads = 8192
+    private let maxQuads = 16384
     /// Latest samples drawn as goniometer dots (~32 ms at 48 kHz), oldest faintest.
     private let goniometerPoints = 1536
     private var goniometerGain: Float = 1
+    private var scopeGain: Float = 1
     // Spectrogram: ring of columns in a texture; one tiny column upload per new column.
     private let spectrogramWidth = 1024
     private let spectrogramHeight = 512
@@ -197,7 +208,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             return nil
         }
         buffers = (0..<3).compactMap { _ in
-            device.makeBuffer(length: MemoryLayout<Quad>.stride * 8192, options: .storageModeShared)
+            device.makeBuffer(length: MemoryLayout<Quad>.stride * 16384, options: .storageModeShared)
         }
         let sample: StaticString = "-00.0"
         let valueWidth = sample.withUTF8Buffer { atlas.width($0, height: atlas.cellHeight) }
@@ -265,8 +276,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         var corr: SIMD4<Float>?
         var rows = 0
         var rowH: Float = 0
-        let hasSpectral = showS || showSpectrogram
+        // Spectrum, spectrogram and oscilloscope share the flex area.
+        let hasSpectral = showS || showSpectrogram || showOscilloscope
         var sgram: SIMD4<Float>?
+        var scope: SIMD4<Float>?
         let loudBarIsFlex = showL && !hasSpectral && !showM
         let showStereo = showGoniometer || showCorrelation
         let stereoIsFlex = showStereo && !hasSpectral && !showM && !showL
@@ -306,7 +319,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 }
             }
             let flex = SIMD4(pad, pad, right - pad, inner)
-            if hasSpectral { (spec, sgram) = splitSpectral(flex, horizontal: true, pad: pad) }
+            if hasSpectral { (spec, sgram, scope) = splitFlex(flex, horizontal: true, pad: pad) }
             else if showM { meter = (flex, true) }
         } else {
             let inner = W - 2 * pad
@@ -338,7 +351,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 }
             }
             let flex = SIMD4(pad, bottom, inner, H - pad - bottom)
-            if hasSpectral { (spec, sgram) = splitSpectral(flex, horizontal: false, pad: pad) }
+            if hasSpectral { (spec, sgram, scope) = splitFlex(flex, horizontal: false, pad: pad) }
             else if showM { meter = (flex, false) }
         }
         if stereoIsFlex { // only the stereo section is visible: largest square, correlation below it
@@ -352,7 +365,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
 
         let bandCount = spec.map { max(8, Int((horizontal ? $0.z : $0.w) / (3 * s))) } ?? 0
-        analyzer.update(dt: dt, now: now, bandCount: bandCount, spectrogramRows: sgram == nil ? 0 : spectrogramHeight)
+        let scopeFrames = scope == nil ? 0 : max(16, Int(Double(scopeWindowMs) / 1000 * analyzer.sampleRate))
+        analyzer.update(dt: dt, now: now, bandCount: bandCount,
+                        spectrogramRows: sgram == nil ? 0 : spectrogramHeight, scopeFrames: scopeFrames)
         if sgram != nil { advanceSpectrogram(dt: dt) }
 
         inFlight.wait()
@@ -361,6 +376,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         var w = QuadWriter(ptr: buffer.contents().bindMemory(to: Quad.self, capacity: maxQuads), capacity: maxQuads)
 
         if let sgram { drawSpectrogram(&w, sgram, horizontal: horizontal, s: s) }
+        if let scope { drawOscilloscope(&w, scope, horizontal: horizontal, s: s, dt: dt) }
         if let spec { drawSpectrum(&w, spec, horizontal: horizontal, s: s) }
         if let (r, alongX) = meter { drawMeters(&w, r, levelAlongX: alongX, s: s) }
         if let (r, alongX) = loudBar { drawLoudnessBar(&w, r, alongX: alongX, s: s) }
@@ -537,16 +553,22 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     // MARK: Spectrogram
 
-    /// Spectrum and spectrogram share the flex area: side by side in horizontal bars
-    /// (spectrum next to the meters), stacked in vertical bars.
-    private func splitSpectral(_ f: SIMD4<Float>, horizontal: Bool, pad: Float) -> (SIMD4<Float>?, SIMD4<Float>?) {
-        guard showSpectrum && showSpectrogram else { return showSpectrum ? (f, nil) : (nil, f) }
-        if horizontal {
-            let w = (f.z - pad) / 2
-            return (SIMD4(f.x + w + pad, f.y, w, f.w), SIMD4(f.x, f.y, w, f.w))
+    /// Splits the flex area evenly between the visible views. Horizontal bars, left → right:
+    /// spectrogram, oscilloscope, spectrum (next to the meters). Vertical bars, top → bottom, same order.
+    private func splitFlex(_ f: SIMD4<Float>, horizontal: Bool, pad: Float)
+        -> (spectrum: SIMD4<Float>?, spectrogram: SIMD4<Float>?, scope: SIMD4<Float>?) {
+        let n = Float((showSpectrogram ? 1 : 0) + (showOscilloscope ? 1 : 0) + (showSpectrum ? 1 : 0))
+        guard n > 0 else { return (nil, nil, nil) }
+        let extent = ((horizontal ? f.z : f.w) - pad * (n - 1)) / n
+        var cursor: Float = 0
+        func next(_ on: Bool) -> SIMD4<Float>? {
+            guard on else { return nil }
+            defer { cursor += extent + pad }
+            return horizontal ? SIMD4(f.x + cursor, f.y, extent, f.w)
+                              : SIMD4(f.x, f.y + f.w - cursor - extent, f.z, extent)
         }
-        let h = (f.w - pad) / 2
-        return (SIMD4(f.x, f.y, f.z, h), SIMD4(f.x, f.y + h + pad, f.z, h))
+        let sg = next(showSpectrogram), sc = next(showOscilloscope), sp = next(showSpectrum)
+        return (sp, sg, sc)
     }
 
     /// Scrolls at a fixed rate independent of the frame rate: writes as many columns as are due.
@@ -576,6 +598,93 @@ final class Renderer: NSObject, MTKViewDelegate {
             let p = log10f(f / 20) / 3 * freqExtent
             if horizontal { drawText(&w, text, x: r.x + 2 * s, y: r.y + p - labelH * 0.5, height: labelH, color: Palette.label) }
             else { drawText(&w, text, x: r.x + p + 2 * s, y: r.y + s, height: labelH, color: Palette.label) }
+        }
+    }
+
+    // MARK: Oscilloscope
+
+    /// Waveform drawn as one min/max bar per point column (continuous at any zoom).
+    /// Horizontal bars: time left → right. Vertical bars: time bottom → top, amplitude across.
+    private func drawOscilloscope(_ w: inout QuadWriter, _ r: SIMD4<Float>, horizontal: Bool, s: Float, dt: Float) {
+        let timeExtent = horizontal ? r.z : r.w
+        let ampExtent = horizontal ? r.w : r.z
+        let half = ampExtent / 2
+        let hair = max(1, 0.5 * s)
+        w.add(r.x, r.y, r.z, r.w, Palette.panel)
+        for level in Self.scopeGridLevels {
+            let p = half + level * half - hair / 2
+            if horizontal { w.add(r.x, r.y + p, r.z, hair, level == 0 ? Palette.gridStrong : Palette.grid) }
+            else { w.add(r.x + p, r.y, hair, r.w, level == 0 ? Palette.gridStrong : Palette.grid) }
+        }
+
+        let frames = analyzer.scopeFrames
+        guard frames > 1 else { return }
+        let buf = analyzer.scopeBuffer + analyzer.scopeStart * 2
+
+        // Auto gain on the displayed window: shrink fast, grow slowly, +24 dB max, hold in silence.
+        var peak: Float = 0
+        vDSP_maxmgv(buf, 1, &peak, vDSP_Length(frames * 2))
+        if goniometerAutoGain {
+            if peak > 1e-4 {
+                let target = min(16, max(1, 0.9 / peak))
+                let rate: Float = target < scopeGain ? 12 : 1.5
+                scopeGain += (target - scopeGain) * min(1, dt * rate)
+            }
+        } else {
+            scopeGain = 1
+        }
+
+        let columns = max(2, Int(timeExtent / s))
+        let colSize = timeExtent / Float(columns)
+        let framesPerColumn = Float(frames - 1) / Float(columns)
+        let g = scopeGain * half
+        let thickness = max(1.5 * s, 1)
+        let channels = scopeStereo ? 2 : 1
+
+        for ch in 0..<channels {
+            let color = scopeStereo ? (ch == 0 ? Palette.scopeLeft : Palette.scopeRight) : Palette.scopeMid
+            @inline(__always) func sample(_ i: Int) -> Float {
+                scopeStereo ? buf[2 * i + ch] : (buf[2 * i] + buf[2 * i + 1]) * 0.5
+            }
+            @inline(__always) func at(_ x: Float) -> Float {
+                let i = min(Int(x), frames - 2)
+                let f = x - Float(i)
+                let a = sample(i)
+                return a + (sample(i + 1) - a) * f
+            }
+            var prev = at(0)
+            for c in 0..<columns {
+                let b = Float(c + 1) * framesPerColumn
+                let next = at(b)
+                var lo = min(prev, next), hi = max(prev, next)
+                let first = Int(Float(c) * framesPerColumn) + 1
+                let last = min(Int(b), frames - 1)
+                if first <= last {
+                    for i in first...last { let v = sample(i); lo = min(lo, v); hi = max(hi, v) }
+                }
+                prev = next
+                let a0 = min(max(half + lo * g, 0), ampExtent)
+                let a1 = min(max(half + hi * g, 0), ampExtent)
+                let span = max(a1 - a0, thickness)
+                let a = (a0 + a1 - span) / 2
+                let t = Float(c) * colSize
+                if horizontal { w.add(r.x + t, r.y + a, colSize, span, color) }
+                else { w.add(r.x + a, r.y + t, span, colSize, color) }
+            }
+        }
+
+        // Time window label in the corner.
+        guard ampExtent >= 26 * s else { return }
+        var n = 0
+        let ms = Int(scopeWindowMs.rounded())
+        if ms >= 100 { scratch[n] = UInt8(ascii: "0") + UInt8(ms / 100 % 10); n += 1 }
+        if ms >= 10 { scratch[n] = UInt8(ascii: "0") + UInt8(ms / 10 % 10); n += 1 }
+        scratch[n] = UInt8(ascii: "0") + UInt8(ms % 10); n += 1
+        for c in " ms".utf8 { scratch[n] = c; n += 1 }
+        let labelH = 11 * s
+        scratch.withUnsafeBufferPointer { b in
+            let text = UnsafeBufferPointer(rebasing: b[0..<n])
+            drawText(&w, text, x: r.x + 3 * s, y: r.y + r.w - labelH - s, height: labelH, color: Palette.label)
         }
     }
 
