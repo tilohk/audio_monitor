@@ -139,6 +139,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     var goniometerAutoGain = true
     /// LUFS target for coloring and the target tick; nil = off.
     var loudnessTarget: Double? = -14
+    /// Window / full-screen dashboard instead of a thin bar: analysis views as wide rows,
+    /// meters, loudness and stereo in a column on the right.
+    var dashboardLayout = false
     /// Called when everything has decayed to silence for a moment → caller can pause the view.
     var onIdle: (() -> Void)?
 
@@ -233,6 +236,8 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
+    /// Time of the last rendered frame (for the stall watchdog).
+    private(set) var lastFrameAt: CFTimeInterval = 0
     func resetClock() { lastTime = 0; silentSince = nil }
 
     func draw(in view: MTKView) {
@@ -274,6 +279,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private func renderFrame(W: Float, H: Float, s: Float,
                              target: () -> (MTLRenderPassDescriptor, MTLDrawable?)?) -> MTLCommandBuffer? {
         let now = CACurrentMediaTime()
+        lastFrameAt = now
         let dt = Float(lastTime == 0 ? 1.0 / 60 : min(0.1, now - lastTime))
         lastTime = now
         let horizontal = W >= H
@@ -302,7 +308,11 @@ final class Renderer: NSObject, MTKViewDelegate {
         var cpu: SIMD4<Float>?
         var stereoArea = SIMD4(pad, pad, W - 2 * pad, H - 2 * pad)
 
-        if horizontal {
+        if dashboardLayout {
+            layoutDashboard(W: W, H: H, s: s, pad: pad, corrH: corrH, hasSpectral: hasSpectral, showStereo: showStereo,
+                            spec: &spec, sgram: &sgram, scope: &scope, wave: &wave, meter: &meter, loudText: &loudText,
+                            loudBar: &loudBar, gonio: &gonio, corr: &corr, cpu: &cpu, rows: &rows, rowH: &rowH)
+        } else if horizontal {
             let inner = H - 2 * pad
             var right = W - pad
             var left = pad
@@ -356,9 +366,9 @@ final class Renderer: NSObject, MTKViewDelegate {
                 top -= ch + pad
                 stereoArea = SIMD4(pad, pad, inner, top - pad)
             }
-            if showM && hasSpectral {
-                let mh = max(90 * s, H * 0.25)
-                meter = (SIMD4(pad, bottom, inner, mh), false)
+            if showM { // L and R as two horizontal bars at the bottom, dB scale underneath
+                let mh = 26 * s + (showMeterScale ? 11 * s : 0)
+                meter = (SIMD4(pad, bottom, inner, mh), true)
                 bottom += mh + pad
             }
             if showL {
@@ -384,9 +394,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
             let flex = SIMD4(pad, bottom, inner, top - bottom)
             if hasSpectral { (spec, sgram, scope, wave) = splitFlex(flex, horizontal: false, pad: pad) }
-            else if showM { meter = (flex, false) }
         }
-        if stereoIsFlex { // only the stereo section is visible: largest square, correlation below it
+        if stereoIsFlex && !dashboardLayout { // only the stereo section is visible: largest square, correlation below it
             let area = stereoArea
             let corrSpace = showCorrelation ? corrH + 3 * s : 0
             let side = showGoniometer ? min(area.z, area.w - corrSpace) : min(area.z, 160 * s)
@@ -396,7 +405,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             if showCorrelation { corr = SIMD4(x, showGoniometer ? y : area.y + (area.w - corrH) / 2, side, corrH) }
         }
 
-        let bandCount = spec.map { max(8, Int((horizontal ? $0.z : $0.w) / (3 * s))) } ?? 0
+        // Orientation of the analysis views: time / frequency along x in horizontal bars and the dashboard.
+        let viewsAlongX = horizontal || dashboardLayout
+        let bandCount = spec.map { max(8, Int((viewsAlongX ? $0.z : $0.w) / (3 * s))) } ?? 0
         let scopeFrames = scope == nil ? 0 : max(16, Int(Double(scopeWindowMs) / 1000 * analyzer.sampleRate))
         analyzer.update(dt: dt, now: now, bandCount: bandCount,
                         spectrogramRows: sgram == nil ? 0 : spectrogramHeight, scopeFrames: scopeFrames)
@@ -407,19 +418,19 @@ final class Renderer: NSObject, MTKViewDelegate {
         bufferIndex = (bufferIndex + 1) % buffers.count
         var w = QuadWriter(ptr: buffer.contents().bindMemory(to: Quad.self, capacity: maxQuads), capacity: maxQuads)
 
-        if let sgram { drawSpectrogram(&w, sgram, horizontal: horizontal, s: s) }
+        if let sgram { drawSpectrogram(&w, sgram, horizontal: viewsAlongX, s: s) }
         if let wave {
             waveform.update(ring: analyzer.ring, sampleRate: analyzer.sampleRate)
-            drawWaveformHistory(&w, wave, horizontal: horizontal, s: s)
+            drawWaveformHistory(&w, wave, horizontal: viewsAlongX, s: s)
         }
-        if let scope { drawOscilloscope(&w, scope, horizontal: horizontal, s: s, dt: dt) }
-        if let spec { drawSpectrum(&w, spec, horizontal: horizontal, s: s) }
+        if let scope { drawOscilloscope(&w, scope, horizontal: viewsAlongX, s: s, dt: dt) }
+        if let spec { drawSpectrum(&w, spec, horizontal: viewsAlongX, s: s) }
         if let (r, alongX) = meter { drawMeters(&w, r, levelAlongX: alongX, s: s) }
         if let (r, alongX) = loudBar { drawLoudnessBar(&w, r, alongX: alongX, s: s) }
         if let loudText { drawLoudnessText(&w, loudText, rows: rows, rowHeight: rowH) }
         if let cpu {
             updateCPU(now: now)
-            drawCPU(&w, cpu, twoRows: horizontal && H - 2 * pad >= 26 * s)
+            drawCPU(&w, cpu, twoRows: !dashboardLayout && horizontal && H - 2 * pad >= 26 * s)
         }
         if let gonio, gonio.z >= 16 * s { drawGoniometer(&w, gonio, s: s, dt: dt) }
         if let corr { drawCorrelation(&w, corr, s: s) }
@@ -461,6 +472,57 @@ final class Renderer: NSObject, MTKViewDelegate {
             silentSince = nil
         }
         return cb
+    }
+
+    // MARK: Dashboard layout
+
+    /// Left: the analysis views stacked as full-width rows (spectrogram, waveform, scope, spectrum).
+    /// Right column, top → bottom: CPU, goniometer + correlation, loudness readouts and bar, level meters.
+    /// Without analysis views the column takes the whole window.
+    private func layoutDashboard(W: Float, H: Float, s: Float, pad basePad: Float, corrH: Float, hasSpectral: Bool, showStereo: Bool,
+                                 spec: inout SIMD4<Float>?, sgram: inout SIMD4<Float>?, scope: inout SIMD4<Float>?,
+                                 wave: inout SIMD4<Float>?, meter: inout (SIMD4<Float>, Bool)?, loudText: inout SIMD4<Float>?,
+                                 loudBar: inout (SIMD4<Float>, Bool)?, gonio: inout SIMD4<Float>?, corr: inout SIMD4<Float>?,
+                                 cpu: inout SIMD4<Float>?, rows: inout Int, rowH: inout Float) {
+        let pad = 2 * basePad // more air in a big window
+        var right = W - pad
+        if showMeters || showLoudness || showStereo || showCPU {
+            let colW = hasSpectral ? min(max(W * 0.24, 200 * s), 380 * s) : min(W - 2 * pad, 420 * s)
+            let x0 = hasSpectral ? right - colW : (W - colW) / 2 // centered when it is the only content
+            var top = H - pad
+            let bottom = pad
+            if showCPU {
+                let ch = min(16 * s, colW / cpuTextWidth(height: 1, twoRows: false))
+                cpu = SIMD4(x0, top - ch, colW, ch)
+                top -= ch + pad
+            }
+            if showGoniometer {
+                let side = min(colW, (top - bottom) * (showMeters ? 0.5 : 0.75))
+                gonio = SIMD4(x0 + (colW - side) / 2, top - side, side, side)
+                top -= side + (showCorrelation ? 4 * s : pad)
+            }
+            if showCorrelation {
+                let cw = showGoniometer ? gonio!.z : colW
+                corr = SIMD4(x0 + (colW - cw) / 2, top - corrH, cw, corrH)
+                top -= corrH + pad
+            }
+            if showLoudness {
+                rows = 3
+                rowH = min(22 * s, colW / loudnessRowUnitWidth)
+                loudText = SIMD4(x0, top - rowH * 3, colW, rowH * 3)
+                top -= rowH * 3 + 4 * s
+                loudBar = (SIMD4(x0, top - 8 * s, colW, 8 * s), true)
+                top -= 8 * s + pad
+            }
+            if showMeters && top - bottom > 40 * s { // two vertical bars, not wider than they need to be
+                let mw = min(colW, 90 * s + (showMeterScale ? meterScaleColumnWidth(s) : 0))
+                meter = (SIMD4(x0 + (colW - mw) / 2, bottom, mw, top - bottom), false)
+            }
+            right = x0 - pad
+        }
+        if hasSpectral {
+            (spec, sgram, scope, wave) = splitFlex(SIMD4(pad, pad, right - pad, H - 2 * pad), horizontal: false, pad: pad)
+        }
     }
 
     // MARK: Text

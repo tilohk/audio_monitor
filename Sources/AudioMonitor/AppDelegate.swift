@@ -6,12 +6,17 @@ enum DockEdge: String, CaseIterable {
     case top = "Top", bottom = "Bottom", left = "Left", right = "Right"
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+enum DisplayMode: String, CaseIterable {
+    case bar = "Bar", window = "Window", fullScreen = "Full Screen"
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     private let ring = RingBuffer()
     private let loudness = LoudnessMeter()
     private lazy var capture = AudioCapture(ring: ring, loudness: loudness)
     private lazy var analyzer = Analyzer(ring: ring)
     private var panel: MeterPanel!
+    private var window: MeterWindow!
     private var meterView: MeterView!
     private var renderer: Renderer!
     private var statusItem: NSStatusItem!
@@ -48,6 +53,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         get { DockEdge(rawValue: defaults.string(forKey: "dockEdge") ?? "") }
         set { defaults.set(newValue?.rawValue, forKey: "dockEdge") }
     }
+    private var displayMode: DisplayMode {
+        get { DisplayMode(rawValue: defaults.string(forKey: "displayMode") ?? "") ?? .bar }
+        set { defaults.set(newValue.rawValue, forKey: "displayMode") }
+    }
+    /// The window currently showing the meters.
+    private var host: NSWindow { displayMode == .bar ? panel : window }
     private var clickThrough: Bool {
         get { defaults.bool(forKey: "clickThrough") }
         set { defaults.set(newValue, forKey: "clickThrough") }
@@ -63,6 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         meterView.colorPixelFormat = .bgra8Unorm
         meterView.framebufferOnly = true
         meterView.enableSetNeedsDisplay = false
+        meterView.isPaused = true // frames come from our own display link (see makeDisplayLink)
         meterView.autoResizeDrawable = true
         meterView.wantsLayer = true
         meterView.layer?.isOpaque = false
@@ -90,26 +102,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         renderer.goniometerAutoGain = flag("goniometerAutoGain")
         renderer.loudnessTarget = loudnessTarget == 0 ? nil : loudnessTarget
         meterView.onDoubleClick = { [weak self] in self?.loudness.resetIntegrated() }
+        meterView.onEscape = { [weak self] in
+            guard let self, self.displayMode == .fullScreen else { return }
+            self.setDisplayMode(.window)
+        }
         renderer.onIdle = { [weak self] in self?.enterIdle() }
         applyFPS()
-        panel.contentView = meterView
         panel.ignoresMouseEvents = clickThrough
-
         if !panel.setFrameUsingName("MeterPanel") { dock(.bottom) }
         panel.setFrameAutosaveName("MeterPanel")
+
+        window = MeterWindow()
+        window.delegate = self
+        if !window.setFrameUsingName("MeterWindow") { placeWindow(on: Self.secondaryScreen(avoiding: panel.screen)) }
+        window.setFrameAutosaveName("MeterWindow")
 
         menu.delegate = self
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: "AudioMonitor")
         statusItem.menu = menu
 
-        NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification,
-                                               object: panel, queue: .main) { [weak self] _ in
-            self?.updatePaused()
+        for w in [panel as NSWindow, window as NSWindow] {
+            NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification,
+                                                   object: w, queue: .main) { [weak self] _ in
+                self?.visibilityChanged()
+            }
+        }
+        NotificationCenter.default.addObserver(forName: NSWindow.didDeminiaturizeNotification,
+                                               object: window, queue: .main) { [weak self] _ in
+            self?.visibilityChanged()
         }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                object: nil, queue: .main) { [weak self] _ in
-            guard let self, let edge = self.dockEdge else { return }
+            guard let self, self.displayMode == .bar, let edge = self.dockEdge else { return }
             self.dock(edge)
         }
 
@@ -152,12 +177,104 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let line = String(format: "status=%@ frames=%ld peak=%.4f rmsL=%.1f M=%.1f S=%.1f I=%.1f corr=%.2f paused=%d\n",
                                   self.capture.status, self.ring.framesWritten, self.ring.currentPeak(),
                                   self.analyzer.rms.x, self.loudness.momentary, self.loudness.shortTerm,
-                                  self.loudness.integrated, self.analyzer.correlation, self.meterView.isPaused ? 1 : 0)
+                                  self.loudness.integrated, self.analyzer.correlation, self.renderingPaused ? 1 : 0)
                 handle?.write(line.data(using: .utf8)!)
             }
         }
 
-        panel.orderFrontRegardless()
+        makeDisplayLink()
+        showHost()
+        startWatchdog()
+    }
+
+    // MARK: Display mode (bar / window / full screen)
+
+    /// Puts the meter view into the window for the current mode and shows it.
+    private func showHost() {
+        let mode = displayMode
+        let target: NSWindow = mode == .bar ? panel : window
+        if meterView.window !== target {
+            target.contentView = meterView
+        }
+        renderer.dashboardLayout = mode != .bar
+        meterView.showsSettingsButton = mode != .bar
+        meterView.layer?.cornerRadius = mode == .bar ? 6 : 0
+        switch mode {
+        case .bar:
+            if window.styleMask.contains(.fullScreen) { window.toggleFullScreen(nil) } // orderOut after the animation
+            else { window.orderOut(nil) }
+            panel.orderFrontRegardless()
+        case .window, .fullScreen:
+            panel.orderOut(nil)
+            NSApp.activate()
+            window.makeKeyAndOrderFront(nil)
+            window.makeFirstResponder(meterView)
+            if (mode == .fullScreen) != window.styleMask.contains(.fullScreen) { window.toggleFullScreen(nil) }
+        }
+        exitIdle()
+    }
+
+    private func setDisplayMode(_ mode: DisplayMode) {
+        guard mode != displayMode else { return }
+        displayMode = mode
+        showHost()
+    }
+
+    /// Centers the window on `screen` at up to 80 % of its size.
+    private func placeWindow(on screen: NSScreen?) {
+        guard let screen = screen ?? NSScreen.main else { return }
+        let vf = screen.visibleFrame
+        let size = NSSize(width: min(1400, vf.width * 0.8), height: min(800, vf.height * 0.8))
+        window.setFrame(NSRect(x: vf.midX - size.width / 2, y: vf.midY - size.height / 2,
+                               width: size.width, height: size.height), display: true)
+    }
+
+    /// A screen other than `avoiding` (typically the second monitor), else the main screen.
+    private static func secondaryScreen(avoiding: NSScreen?) -> NSScreen? {
+        NSScreen.screens.first { $0 != (avoiding ?? NSScreen.main) } ?? NSScreen.main
+    }
+
+    /// Full screen on another monitor: leave full screen, move, then enter it again there.
+    private var pendingScreen: NSScreen?
+    /// Hide requested while in full screen: hide once the exit animation is done (stays in full-screen mode).
+    private var pendingHide = false
+
+    private func moveWindow(to screen: NSScreen) {
+        if window.styleMask.contains(.fullScreen) {
+            pendingScreen = screen
+            window.toggleFullScreen(nil)
+        } else {
+            placeWindow(on: screen)
+            if displayMode == .fullScreen { window.toggleFullScreen(nil) }
+        }
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        if displayMode == .window { displayMode = .fullScreen } // green button
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        if let screen = pendingScreen {
+            pendingScreen = nil
+            placeWindow(on: screen)
+            window.toggleFullScreen(nil)
+        } else if pendingHide {
+            pendingHide = false
+            window.orderOut(nil)
+            updatePaused()
+        } else if displayMode == .bar {
+            window.orderOut(nil)
+        } else if displayMode == .fullScreen {
+            displayMode = .window // green button / Esc
+        }
+    }
+
+    /// The close button only hides the window: really closing it tears down MTKView's display link,
+    /// which then never restarts when the window is shown again.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        sender.orderOut(nil)
+        visibilityChanged()
+        return false
     }
 
     // MARK: Development helpers
@@ -207,14 +324,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let renderer: Renderer = self.renderer
         let saved = Self.sections.map { renderer[keyPath: $0.path] }
         let all = Set(Self.sections.map(\.key))
-        let shots: [(String, Int, Int, Set<String>)] = [
-            ("h-all", 2800, 144, all),
-            ("h-default", 2400, 112, all.subtracting(["showSpectrogram", "showOscilloscope"])),
-            ("h-scope", 1600, 112, ["showOscilloscope", "showMeters"]),
-            ("h-waveform", 1600, 112, ["showWaveform", "showMeters"]),
-            ("v-all", 260, 2000, all),
+        let savedDashboard = renderer.dashboardLayout
+        let shots: [(String, Int, Int, Set<String>, Bool)] = [
+            ("h-all", 2800, 144, all, false),
+            ("h-default", 2400, 112, all.subtracting(["showSpectrogram", "showOscilloscope"]), false),
+            ("h-scope", 1600, 112, ["showOscilloscope", "showMeters"], false),
+            ("h-waveform", 1600, 112, ["showWaveform", "showMeters"], false),
+            ("v-all", 260, 2000, all, false),
+            ("window-all", 2400, 1400, all, true),
+            ("window-stereo", 1200, 900, ["showMeters", "showLoudness", "showGoniometer", "showCorrelation"], true),
         ]
-        for (name, w, h, on) in shots {
+        for (name, w, h, on, dashboard) in shots {
+            renderer.dashboardLayout = dashboard
             for section in Self.sections { renderer[keyPath: section.path] = on.contains(section.key) }
             // A few frames so smoothing, auto gain and the spectrogram history settle.
             for _ in 0..<90 { _ = renderer.snapshot(width: w, height: h, scale: 2); usleep(16_000) }
@@ -225,6 +346,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             CGImageDestinationFinalize(dest)
         }
         for (section, value) in zip(Self.sections, saved) { renderer[keyPath: section.path] = value }
+        renderer.dashboardLayout = savedDashboard
         FileManager.default.createFile(atPath: "\(dir)/done", contents: nil)
     }
 
@@ -243,7 +365,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if renderer.showCPU {
             renderer.restartCPUMeasurement()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                guard let self, self.isIdle, self.panel.isVisible else { return }
+                guard let self, self.isIdle, self.host.isVisible else { return }
                 self.meterView.draw()
             }
         }
@@ -266,17 +388,91 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updatePaused()
     }
 
+    /// The meter window was shown again (restored from the Dock, uncovered, …): wake up and draw
+    /// fresh frames even if we were idle, so it never shows a stale picture. If it is still silent,
+    /// the renderer goes idle again after a second.
+    private var wasVisible = true
+
+    private var hostVisible: Bool {
+        let host = self.host
+        return host.isVisible && !host.isMiniaturized && host.occlusionState.contains(.visible)
+    }
+
+    private func visibilityChanged() {
+        let visible = hostVisible
+        defer { wasVisible = visible }
+        if visible && !wasVisible { exitIdle() } else { updatePaused() }
+    }
+
+    // MARK: Watchdog
+
+    /// Safety net for window transitions (mode switches, full screen, minimize, hide/show): twice a
+    /// second, catch visibility changes that came without a notification, and restart rendering if
+    /// the view should be drawing but no frame arrived for a second. Costs next to nothing.
+    private var watchdog: Timer?
+    private var resumedAt: CFTimeInterval = 0
+
+    private func startWatchdog() {
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.checkRendering() }
+        timer.tolerance = 0.1
+        RunLoop.main.add(timer, forMode: .common)
+        watchdog = timer
+    }
+
+    private func checkRendering() {
+        if hostVisible != wasVisible { visibilityChanged() }
+        guard wasVisible, !isIdle, !renderingPaused else { return }
+        let now = CACurrentMediaTime()
+        guard now - renderer.lastFrameAt > 1, now - resumedAt > 1 else { return }
+        // Should be drawing but nothing arrived for a second: build a new display link.
+        makeDisplayLink()
+        renderer.resetClock()
+        resumedAt = now
+    }
+
+    // MARK: Frame clock
+
+    /// Our own display link drives the frames (MTKView's built-in timer is off). It follows the view
+    /// across windows and screens, and unlike MTKView's timer it can always be rebuilt; MTKView's never
+    /// restarts after its window was closed.
+    private var displayLink: CADisplayLink?
+    private var renderingPaused: Bool {
+        get { displayLink?.isPaused ?? true }
+        set { displayLink?.isPaused = newValue }
+    }
+
+    private func makeDisplayLink() {
+        let paused = displayLink?.isPaused ?? false
+        displayLink?.invalidate()
+        let link = meterView.displayLink(target: self, selector: #selector(renderTick(_:)))
+        link.isPaused = paused
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+        applyFPS()
+    }
+
+    @objc private func renderTick(_ link: CADisplayLink) {
+        meterView.draw()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if host.isMiniaturized { host.deminiaturize(nil) } else if !host.isVisible { showHost() }
+        return true
+    }
+
     private func updatePaused() {
-        let visible = panel.isVisible && panel.occlusionState.contains(.visible)
+        let host = self.host
+        let visible = host.isVisible && !host.isMiniaturized && host.occlusionState.contains(.visible)
         let paused = isIdle || !visible
-        if meterView.isPaused != paused {
-            if !paused { renderer.resetClock() }
-            meterView.isPaused = paused
+        if renderingPaused != paused {
+            if !paused { renderer.resetClock(); resumedAt = CACurrentMediaTime() }
+            renderingPaused = paused
         }
     }
 
     private func applyFPS() {
-        meterView.preferredFramesPerSecond = fps
+        let rate = Float(fps)
+        displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: rate, maximum: rate, preferred: rate)
     }
 
     // MARK: Docking
@@ -361,19 +557,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item("Reset Integrated Loudness (double-click meter)", #selector(resetLoudness(_:)), nil))
         menu.addItem(.separator())
 
+        let displayMenu = NSMenu()
+        for m in DisplayMode.allCases {
+            displayMenu.addItem(item(m.rawValue, #selector(setDisplay(_:)), m.rawValue, checked: m == displayMode))
+        }
+        if NSScreen.screens.count > 1 {
+            displayMenu.addItem(.separator())
+            displayMenu.addItem(header("Window Screen"))
+            for (i, screen) in NSScreen.screens.enumerated() {
+                let it = item(screen.localizedName, #selector(setWindowScreen(_:)), i,
+                              checked: displayMode != .bar && window.screen == screen)
+                it.isEnabled = displayMode != .bar
+                displayMenu.addItem(it)
+            }
+        }
+        menu.addItem(submenu("Display", displayMenu))
+
+        let isBar = displayMode == .bar
         let dockMenu = NSMenu()
         for e in DockEdge.allCases {
             dockMenu.addItem(item(e.rawValue + " Edge", #selector(setDock(_:)), e.rawValue, checked: e == dockEdge))
         }
         dockMenu.addItem(.separator())
         dockMenu.addItem(item("Free Floating", #selector(undock(_:)), nil, checked: dockEdge == nil))
-        menu.addItem(submenu("Dock", dockMenu))
+        let dockItem = submenu("Dock", dockMenu)
+        dockItem.isEnabled = isBar
+        menu.addItem(dockItem)
 
         let thicknessMenu = NSMenu()
         for t in Self.thicknessSteps {
             thicknessMenu.addItem(item("\(Int(t)) pt", #selector(setThickness(_:)), Int(t), checked: thickness == t))
         }
-        menu.addItem(submenu("Thickness", thicknessMenu))
+        let thicknessItem = submenu("Thickness", thicknessMenu)
+        thicknessItem.isEnabled = isBar
+        menu.addItem(thicknessItem)
 
         let fpsMenu = NSMenu()
         for f in [30, 60, 120] {
@@ -381,8 +598,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menu.addItem(submenu("Frame Rate", fpsMenu))
 
-        menu.addItem(item("Click-Through", #selector(toggleClickThrough(_:)), nil, checked: clickThrough))
-        menu.addItem(item(panel.isVisible ? "Hide Meter" : "Show Meter", #selector(toggleVisible(_:)), nil))
+        let clickItem = item("Click-Through", #selector(toggleClickThrough(_:)), nil, checked: clickThrough)
+        clickItem.isEnabled = isBar
+        menu.addItem(clickItem)
+        menu.addItem(item(host.isVisible ? "Hide Meter" : "Show Meter", #selector(toggleVisible(_:)), nil))
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit AudioMonitor", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
     }
@@ -491,6 +710,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         exitIdle()
     }
 
+    @objc private func setDisplay(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let m = DisplayMode(rawValue: raw) else { return }
+        setDisplayMode(m)
+    }
+
+    @objc private func setWindowScreen(_ sender: NSMenuItem) {
+        guard let i = sender.representedObject as? Int, i < NSScreen.screens.count else { return }
+        moveWindow(to: NSScreen.screens[i])
+    }
+
     @objc private func setDock(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let e = DockEdge(rawValue: raw) else { return }
         dock(e)
@@ -530,7 +759,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func toggleVisible(_ sender: NSMenuItem) {
-        if panel.isVisible { panel.orderOut(nil) } else { panel.orderFrontRegardless() }
+        if host.isVisible {
+            if window.styleMask.contains(.fullScreen) && displayMode != .bar {
+                // Leave full screen first; hiding mid-animation leaves an empty full-screen space.
+                pendingHide = true
+                window.toggleFullScreen(nil)
+            } else {
+                host.orderOut(nil)
+            }
+        } else {
+            showHost()
+        }
         updatePaused()
     }
 }

@@ -17,6 +17,7 @@ It was built as a personal alternative to [MiniMeters](https://minimeters.app/),
 - **Goniometer** (vectorscope) and **stereo correlation** meter, with auto gain
 - **CPU readout** of the app itself
 - Docking to any screen edge, five thickness steps (48–200 pt), free floating, click-through
+- **Window** and **Full Screen** display modes with a dashboard layout, e.g. for a second monitor (Display menu, with a screen picker; Esc leaves full screen)
 - Rendering pauses completely when the audio is silent or the bar is hidden
 
 Everything is configured from the right-click menu on the bar or from the menu bar icon. Double-click the bar to reset the integrated loudness.
@@ -55,7 +56,7 @@ SIGN_ID="Apple Development: Your Name (TEAMID)" ./build.sh
 
 The tap is rebuilt automatically when Live starts or quits, or when the default output device changes.
 
-**CPU use.** Most of the cost is macOS presenting frames, not the analysis. With every view on and the bar at full screen width on an M-series Mac, the app uses roughly 6–8 % of one core at 30 fps (the default) and roughly 10 % at 60 fps. It uses under 0.5 % while paused on silence.
+**CPU use.** Most of the cost is macOS presenting frames, not the analysis. With every view on and the bar at full screen width on an M-series Mac, the app uses roughly 5 % of one core at 30 fps (the default) and roughly 8 % at 60 fps. It uses under 0.5 % while paused on silence.
 
 ### Source layout
 
