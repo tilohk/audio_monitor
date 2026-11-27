@@ -97,6 +97,19 @@ final class RingBuffer: @unchecked Sendable {
 
     var framesWritten: Int { writePos.load(ordering: .acquiring) }
 
+    /// Calls `body` with up to two contiguous interleaved segments for absolute frames `start..<end`.
+    /// The range is clamped to what is still in the buffer.
+    @inline(__always)
+    func withFrames(from start: Int, to end: Int, _ body: (UnsafePointer<Float>, Int) -> Void) {
+        let from = max(start, end - capacity / 2)
+        let frames = end - from
+        guard frames > 0 else { return }
+        let s = from & mask
+        let first = min(frames, capacity - s)
+        body(UnsafePointer(data + s * 2), first)
+        if frames > first { body(UnsafePointer(data), frames - first) }
+    }
+
     /// Calls `body` with up to two contiguous interleaved segments covering the latest `frames` frames.
     @inline(__always)
     func withLatest(frames requested: Int, _ body: (UnsafePointer<Float>, Int) -> Void) {

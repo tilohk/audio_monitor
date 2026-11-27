@@ -78,6 +78,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         renderer.showGoniometer = flag("showGoniometer")
         renderer.showSpectrogram = flag("showSpectrogram", default: false)
         renderer.showOscilloscope = flag("showOscilloscope", default: false)
+        renderer.showWaveform = flag("showWaveform", default: false)
+        renderer.waveformColored = flag("waveformColored")
+        if defaults.object(forKey: "waveformSeconds") != nil { renderer.waveform.seconds = defaults.double(forKey: "waveformSeconds") }
         renderer.scopeStereo = flag("scopeStereo", default: false)
         analyzer.scopeTrigger = flag("scopeTrigger")
         if defaults.object(forKey: "scopeWindowMs") != nil { renderer.scopeWindowMs = Float(defaults.double(forKey: "scopeWindowMs")) }
@@ -202,6 +205,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ("h-all", 2800, 144, all),
             ("h-default", 2400, 112, all.subtracting(["showSpectrogram", "showOscilloscope"])),
             ("h-scope", 1600, 112, ["showOscilloscope", "showMeters"]),
+            ("h-waveform", 1600, 112, ["showWaveform", "showMeters"]),
             ("v-all", 260, 2000, all),
         ]
         for (name, w, h, on) in shots {
@@ -293,6 +297,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item("Level Meters", #selector(toggleSection(_:)), "showMeters", checked: renderer.showMeters))
         menu.addItem(item("Spectrum", #selector(toggleSection(_:)), "showSpectrum", checked: renderer.showSpectrum))
         menu.addItem(item("Spectrogram", #selector(toggleSection(_:)), "showSpectrogram", checked: renderer.showSpectrogram))
+        menu.addItem(item("Waveform History", #selector(toggleSection(_:)), "showWaveform", checked: renderer.showWaveform))
         menu.addItem(item("Oscilloscope", #selector(toggleSection(_:)), "showOscilloscope", checked: renderer.showOscilloscope))
         menu.addItem(item("Loudness (LUFS)", #selector(toggleSection(_:)), "showLoudness", checked: renderer.showLoudness))
         menu.addItem(item("Goniometer", #selector(toggleSection(_:)), "showGoniometer", checked: renderer.showGoniometer))
@@ -310,6 +315,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         scopeMenu.addItem(item("Mid (L+R)", #selector(setScopeStereo(_:)), false, checked: !renderer.scopeStereo))
         scopeMenu.addItem(item("L / R Overlay", #selector(setScopeStereo(_:)), true, checked: renderer.scopeStereo))
         menu.addItem(submenu("Oscilloscope", scopeMenu))
+        let waveMenu = NSMenu()
+        for sec in [5, 10, 20, 30] {
+            waveMenu.addItem(item("\(sec) s", #selector(setWaveformSeconds(_:)), sec,
+                                  checked: Int(renderer.waveform.seconds) == sec))
+        }
+        waveMenu.addItem(.separator())
+        waveMenu.addItem(item("Frequency Coloring", #selector(toggleWaveformColor(_:)), nil, checked: renderer.waveformColored))
+        menu.addItem(submenu("Waveform History", waveMenu))
         let speedMenu = NSMenu()
         for sec in [5, 10, 20, 30] {
             speedMenu.addItem(item("\(sec) s", #selector(setSpectrogramSeconds(_:)), sec,
@@ -384,7 +397,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Every view that can be shown or hidden, with its UserDefaults key.
     private static let sections: [(key: String, path: ReferenceWritableKeyPath<Renderer, Bool>)] = [
         ("showMeters", \.showMeters), ("showSpectrum", \.showSpectrum), ("showSpectrogram", \.showSpectrogram),
-        ("showOscilloscope", \.showOscilloscope), ("showLoudness", \.showLoudness),
+        ("showWaveform", \.showWaveform), ("showOscilloscope", \.showOscilloscope), ("showLoudness", \.showLoudness),
         ("showGoniometer", \.showGoniometer), ("showCorrelation", \.showCorrelation),
     ]
 
@@ -405,6 +418,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         renderer.showMeterScale.toggle()
         defaults.set(renderer.showMeterScale, forKey: "showMeterScale")
         exitIdle()
+    }
+
+    @objc private func setWaveformSeconds(_ sender: NSMenuItem) {
+        guard let sec = sender.representedObject as? Int else { return }
+        renderer.waveform.seconds = Double(sec)
+        defaults.set(Double(sec), forKey: "waveformSeconds")
+    }
+
+    @objc private func toggleWaveformColor(_ sender: NSMenuItem) {
+        renderer.waveformColored.toggle()
+        defaults.set(renderer.waveformColored, forKey: "waveformColored")
     }
 
     @objc private func setScopeWindow(_ sender: NSMenuItem) {

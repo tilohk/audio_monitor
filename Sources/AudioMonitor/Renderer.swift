@@ -122,6 +122,10 @@ final class Renderer: NSObject, MTKViewDelegate {
     var showGoniometer = true
     var showSpectrogram = false
     var showOscilloscope = false
+    var showWaveform = false
+    /// Color waveform history columns by their low / mid / high energy split.
+    var waveformColored = true
+    let waveform = WaveformHistory()
     /// Oscilloscope time window in milliseconds.
     var scopeWindowMs: Float = 20
     /// Overlay L and R instead of drawing the mid signal.
@@ -277,9 +281,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         var rows = 0
         var rowH: Float = 0
         // Spectrum, spectrogram and oscilloscope share the flex area.
-        let hasSpectral = showS || showSpectrogram || showOscilloscope
+        let hasSpectral = showS || showSpectrogram || showOscilloscope || showWaveform
         var sgram: SIMD4<Float>?
         var scope: SIMD4<Float>?
+        var wave: SIMD4<Float>?
         let loudBarIsFlex = showL && !hasSpectral && !showM
         let showStereo = showGoniometer || showCorrelation
         let stereoIsFlex = showStereo && !hasSpectral && !showM && !showL
@@ -319,7 +324,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 }
             }
             let flex = SIMD4(pad, pad, right - pad, inner)
-            if hasSpectral { (spec, sgram, scope) = splitFlex(flex, horizontal: true, pad: pad) }
+            if hasSpectral { (spec, sgram, scope, wave) = splitFlex(flex, horizontal: true, pad: pad) }
             else if showM { meter = (flex, true) }
         } else {
             let inner = W - 2 * pad
@@ -351,7 +356,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                 }
             }
             let flex = SIMD4(pad, bottom, inner, H - pad - bottom)
-            if hasSpectral { (spec, sgram, scope) = splitFlex(flex, horizontal: false, pad: pad) }
+            if hasSpectral { (spec, sgram, scope, wave) = splitFlex(flex, horizontal: false, pad: pad) }
             else if showM { meter = (flex, false) }
         }
         if stereoIsFlex { // only the stereo section is visible: largest square, correlation below it
@@ -376,6 +381,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         var w = QuadWriter(ptr: buffer.contents().bindMemory(to: Quad.self, capacity: maxQuads), capacity: maxQuads)
 
         if let sgram { drawSpectrogram(&w, sgram, horizontal: horizontal, s: s) }
+        if let wave {
+            waveform.update(ring: analyzer.ring, sampleRate: analyzer.sampleRate)
+            drawWaveformHistory(&w, wave, horizontal: horizontal, s: s)
+        }
         if let scope { drawOscilloscope(&w, scope, horizontal: horizontal, s: s, dt: dt) }
         if let spec { drawSpectrum(&w, spec, horizontal: horizontal, s: s) }
         if let (r, alongX) = meter { drawMeters(&w, r, levelAlongX: alongX, s: s) }
@@ -554,11 +563,12 @@ final class Renderer: NSObject, MTKViewDelegate {
     // MARK: Spectrogram
 
     /// Splits the flex area evenly between the visible views. Horizontal bars, left → right:
-    /// spectrogram, oscilloscope, spectrum (next to the meters). Vertical bars, top → bottom, same order.
+    /// spectrogram, waveform history, oscilloscope, spectrum (next to the meters).
+    /// Vertical bars, top → bottom, same order.
     private func splitFlex(_ f: SIMD4<Float>, horizontal: Bool, pad: Float)
-        -> (spectrum: SIMD4<Float>?, spectrogram: SIMD4<Float>?, scope: SIMD4<Float>?) {
-        let n = Float((showSpectrogram ? 1 : 0) + (showOscilloscope ? 1 : 0) + (showSpectrum ? 1 : 0))
-        guard n > 0 else { return (nil, nil, nil) }
+        -> (spectrum: SIMD4<Float>?, spectrogram: SIMD4<Float>?, scope: SIMD4<Float>?, waveform: SIMD4<Float>?) {
+        let n = Float((showSpectrogram ? 1 : 0) + (showWaveform ? 1 : 0) + (showOscilloscope ? 1 : 0) + (showSpectrum ? 1 : 0))
+        guard n > 0 else { return (nil, nil, nil, nil) }
         let extent = ((horizontal ? f.z : f.w) - pad * (n - 1)) / n
         var cursor: Float = 0
         func next(_ on: Bool) -> SIMD4<Float>? {
@@ -567,8 +577,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             return horizontal ? SIMD4(f.x + cursor, f.y, extent, f.w)
                               : SIMD4(f.x, f.y + f.w - cursor - extent, f.z, extent)
         }
-        let sg = next(showSpectrogram), sc = next(showOscilloscope), sp = next(showSpectrum)
-        return (sp, sg, sc)
+        let sg = next(showSpectrogram), wf = next(showWaveform), sc = next(showOscilloscope), sp = next(showSpectrum)
+        return (sp, sg, sc, wf)
     }
 
     /// Scrolls at a fixed rate independent of the frame rate: writes as many columns as are due.
@@ -598,6 +608,49 @@ final class Renderer: NSObject, MTKViewDelegate {
             let p = log10f(f / 20) / 3 * freqExtent
             if horizontal { drawText(&w, text, x: r.x + 2 * s, y: r.y + p - labelH * 0.5, height: labelH, color: Palette.label) }
             else { drawText(&w, text, x: r.x + p + 2 * s, y: r.y + s, height: labelH, color: Palette.label) }
+        }
+    }
+
+    // MARK: Waveform history
+
+    /// Mirrored around the center line: outer bar = peak (translucent), inner bar = RMS (solid).
+    /// Horizontal bars: time left → right (newest right). Vertical bars: bottom → top (newest top).
+    private func drawWaveformHistory(_ w: inout QuadWriter, _ r: SIMD4<Float>, horizontal: Bool, s: Float) {
+        let timeExtent = horizontal ? r.z : r.w
+        let ampExtent = horizontal ? r.w : r.z
+        let half = ampExtent / 2
+        let hair = max(1, 0.5 * s)
+        w.add(r.x, r.y, r.z, r.w, Palette.panel)
+        if horizontal { w.add(r.x, r.y + half - hair / 2, r.z, hair, Palette.grid) }
+        else { w.add(r.x + half - hair / 2, r.y, hair, r.w, Palette.grid) }
+
+        let n = WaveformHistory.columnCount
+        let columns = max(2, Int(timeExtent / s))
+        let colSize = timeExtent / Float(columns)
+        let head = waveform.head
+        let mono = SIMD3<Float>(Palette.scopeMid.x, Palette.scopeMid.y, Palette.scopeMid.z)
+        for c in 0..<columns {
+            // Data columns covered by this display column (at least one, so narrow bars stretch).
+            let k0 = c * n / columns
+            let k1 = max(k0, (c + 1) * n / columns - 1)
+            var p: Float = 0, q: Float = 0, best = (head + k0) % n
+            for k in k0...k1 {
+                let i = (head + k) % n
+                if waveform.peak[i] > p { p = waveform.peak[i]; best = i }
+                q = max(q, waveform.rms[i])
+            }
+            guard p > 1e-4 else { continue }
+            let rgb = waveformColored ? waveform.color[best] : mono
+            let outer = min(p, 1) * half, inner = min(q, 1) * half
+            let t = Float(c) * colSize
+            let thin = max(outer * 2, hair)
+            if horizontal {
+                w.add(r.x + t, r.y + half - thin / 2, colSize, thin, SIMD4(rgb.x, rgb.y, rgb.z, 0.45))
+                w.add(r.x + t, r.y + half - inner, colSize, inner * 2, SIMD4(rgb.x, rgb.y, rgb.z, 1))
+            } else {
+                w.add(r.x + half - thin / 2, r.y + t, thin, colSize, SIMD4(rgb.x, rgb.y, rgb.z, 0.45))
+                w.add(r.x + half - inner, r.y + t, inner * 2, colSize, SIMD4(rgb.x, rgb.y, rgb.z, 1))
+            }
         }
     }
 
