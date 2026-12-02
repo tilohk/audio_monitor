@@ -23,6 +23,7 @@ It was built as a personal alternative to [MiniMeters](https://minimeters.app/),
 - Docking to any screen edge, five thickness steps (48–200 pt), free floating, click-through
 - **Window** and **Full Screen** display modes with a dashboard layout, e.g. for a second monitor (Display menu, with a screen picker; Esc leaves full screen)
 - Rendering pauses completely when the audio is silent or the bar is hidden
+- **Analysis takes**: record what Live plays to a 32-bit float WAV plus a JSON sidecar, for [project desk](https://github.com/tilohk/project-desk) to analyse (see below)
 
 Everything is configured from the right-click menu on the bar or from the menu bar icon. Double-click the bar to reset the integrated loudness.
 
@@ -50,11 +51,23 @@ The build is ad-hoc signed by default, which makes macOS ask for the capture per
 SIGN_ID="Apple Development: Your Name (TEAMID)" ./build.sh
 ```
 
+## Recording analysis takes
+
+Choose **Record Analysis Take** in the menu, or press **⌃⌥⌘R** anywhere (also while Live is in front). The bar shows a red timer and the menu bar icon turns red. Press again to stop. A take stops on its own after 30 minutes, or when the capture restarts (Live quits, the output device changes).
+
+Each take is two files in the inbox folder (default `~/Music/audio_monitor/Inbox`, change it under **Takes Inbox**):
+
+- `take-2026-12-01T143210Z.wav`: 32-bit float stereo at the tap's sample rate
+- `take-2026-12-01T143210Z.json`: the sidecar, [contract v1](https://github.com/tilohk/project-desk/blob/main/schemas/take-sidecar.v1.json): sample rate, frame count, dropped frames, and live loudness, peak and clip events
+
+Both are written as `.partial` files and renamed when complete, the JSON last, so a reader never sees half a take. The IO thread only copies samples into a lock-free FIFO; a writer queue writes the file. If the writer ever falls behind, the lost frames are counted in `dropped_frames` instead of overwriting audio. Takes are not sent anywhere.
+
 ## How it works
 
 | Stage | Thread | What happens |
 |---|---|---|
-| Capture | Core Audio IO thread | A process tap on Live (by bundle ID) feeds a private aggregate device with a 256-frame buffer. The IO proc copies the stereo frames into a lock-free ring buffer and runs the loudness meter. Nothing allocates or locks. |
+| Capture | Core Audio IO thread | A process tap on Live (by bundle ID) feeds a private aggregate device with a 256-frame buffer. The IO proc copies the stereo frames into a lock-free ring buffer and runs the loudness meter; while recording, it also copies them into the take FIFO. Nothing allocates or locks. |
+| Recording | Writer queue, every 50 ms | Drains the take FIFO into the WAV file and measures loudness, peak and clip events for the sidecar. |
 | Analysis | Main thread, once per frame | Peak, RMS, correlation and one FFT shared by spectrum and spectrogram (Accelerate/vDSP). Only the samples that arrived since the previous frame are processed. |
 | Rendering | Main thread | Metal. Every bar, line, dot and glyph is an instanced quad, drawn in one draw call per frame. Text comes from a glyph atlas. The spectrogram is a ring texture that receives one column at a time. |
 
@@ -74,8 +87,10 @@ The tap is rebuilt automatically when Live starts or quits, or when the default 
 | `Renderer.swift` | Layout and Metal rendering of all views |
 | `GlyphAtlas.swift` | Bitmap font texture for labels and readouts |
 | `MeterPanel.swift` | Always-on-top, non-activating panel |
-| `AppDelegate.swift` | Settings, menus, docking, idle handling, debug tools |
-| `SelfTest.swift` | Loudness and correlation self-tests |
+| `TakeRecorder.swift` | Take FIFO, WAV writer, sidecar, `.partial` → final rename |
+| `HotKey.swift` | Global ⌃⌥⌘R hotkey (Carbon, no Accessibility permission) |
+| `AppDelegate.swift` | Settings, menus, docking, idle handling, recording UI, debug tools |
+| `SelfTest.swift`, `TakeSelfTest.swift` | Loudness, correlation and recording self-tests |
 
 ## Development
 
@@ -83,7 +98,8 @@ These switches help when working on the app:
 
 | Command | Effect |
 |---|---|
-| `build/audio_monitor.app/Contents/MacOS/audio_monitor --selftest` | Runs the EBU Tech 3341 loudness cases and correlation tests, then exits |
+| `build/audio_monitor.app/Contents/MacOS/audio_monitor --selftest` | Runs the EBU Tech 3341 loudness cases, correlation tests and recording tests (WAV read back bit for bit, sidecar, overflow), then exits |
+| `AM_TESTSIGNAL=1 AM_AUTORECORD=5 AM_INBOX=/tmp/inbox …` | Records a 5 s take of the test signal into `/tmp/inbox`, prints the result and quits; check it with `project-desk-check-take /tmp/inbox/*.json` |
 | `AM_TESTSIGNAL=1 build/audio_monitor.app/Contents/MacOS/audio_monitor` | Feeds a synthetic sweep plus bass tone instead of capturing audio |
 | `AM_DEBUG=/tmp/am.log …` | Writes one status line per second (capture state, levels, loudness) |
 | `AM_SNAPSHOT=/tmp/shots …` | Renders several layouts offscreen to PNG files after 4 s |

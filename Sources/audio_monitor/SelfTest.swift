@@ -1,7 +1,8 @@
 import Foundation
 
 /// `audio_monitor --selftest`: checks the loudness engine against EBU Tech 3341 reference cases
-/// using synthetic 1 kHz sines. Exits non-zero on failure.
+/// using synthetic 1 kHz sines, stereo correlation, and the take recorder (record a test signal,
+/// read the WAV and sidecar back, compare samples). Exits non-zero on failure.
 enum SelfTest {
     static func run() -> Int32 {
         var failures = 0
@@ -54,6 +55,8 @@ enum SelfTest {
             }
             expect("correlation \(name)", Double(analyzer.correlation), target, tolerance: tol)
         }
+
+        failures += TakeSelfTest.run()
 
         print(failures == 0 ? "All tests passed." : "\(failures) test(s) FAILED.")
         return failures == 0 ? 0 : 1

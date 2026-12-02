@@ -13,7 +13,8 @@ enum DisplayMode: String, CaseIterable {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     private let ring = RingBuffer()
     private let loudness = LoudnessMeter()
-    private lazy var capture = AudioCapture(ring: ring, loudness: loudness)
+    private let recorder = TakeRecorder()
+    private lazy var capture = AudioCapture(ring: ring, loudness: loudness, recorder: recorder)
     private lazy var analyzer = Analyzer(ring: ring)
     private var panel: MeterPanel!
     private var window: MeterWindow!
@@ -24,6 +25,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var wakeTimer: Timer?
     private var isIdle = false
     private let defaults = UserDefaults.standard
+    private var hotKey: HotKey?
+    private var recordBadge: NSTextField!
+    private var recordTimer: Timer?
+    /// One line about the last take for the menu ("Saved take-… (3:12)" or why it failed).
+    private var lastTakeMessage: String?
 
     // MARK: Settings
 
@@ -59,6 +65,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
     /// The window currently showing the meters.
     private var host: NSWindow { displayMode == .bar ? panel : window }
+    /// Where takes go; project desk watches this folder (AM_INBOX overrides it for development).
+    private var inboxFolder: URL {
+        get {
+            if let dev = ProcessInfo.processInfo.environment["AM_INBOX"] { return URL(fileURLWithPath: dev) }
+            if let path = defaults.string(forKey: "inboxPath") { return URL(fileURLWithPath: path) }
+            return FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Music/audio_monitor/Inbox", isDirectory: true)
+        }
+        set { defaults.set(newValue.path, forKey: "inboxPath") }
+    }
     private var clickThrough: Bool {
         get { defaults.bool(forKey: "clickThrough") }
         set { defaults.set(newValue, forKey: "clickThrough") }
@@ -138,9 +154,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             self.dock(edge)
         }
 
+        setUpRecording()
         capture.source = source
         capture.onChange = { [weak self] in
             guard let self else { return }
+            // A restart leaves a gap the take would not show, so the take ends here.
+            if self.recorder.isRecording { self.recorder.stop(.sourceRestarted) }
             self.analyzer.sampleRate = self.capture.sampleRate
             self.exitIdle()
         }
@@ -284,7 +303,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     /// Log sine sweep 40 Hz → 12 kHz (6 s) plus a bass note and noise; R is slightly delayed
     /// with its own noise, so the stereo displays show something realistic. 48 kHz, 240-frame blocks.
     private func startTestSignal() {
-        let ring = ring, loudness = loudness
+        let ring = ring, loudness = loudness, recorder = recorder
         loudness.configure(sampleRate: 48_000)
         analyzer.sampleRate = 48_000
         let frames = 240
@@ -315,6 +334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             let input = StereoInput(left: buffer, right: buffer + 1, stride: 2, frames: frames)
             ring.write(input)
             loudness.process(input)
+            recorder.process(input)
         }
         timer.resume()
         testSignalTimer = timer
@@ -353,6 +373,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     func applicationWillTerminate(_ notification: Notification) {
         capture.stop()
+        testSignalTimer?.cancel()
+        if recorder.isRecording { // keep what was recorded: no audio thread is running any more
+            if case .failure(let error) = recorder.stopAndWait() { NSLog("Take on quit: \(error)") }
+        }
     }
 
     // MARK: Idle / visibility (no rendering at all when there is nothing to show)
@@ -500,6 +524,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let status = NSMenuItem(title: capture.status, action: nil, keyEquivalent: "")
         status.isEnabled = false
         menu.addItem(status)
+        menu.addItem(.separator())
+        addRecordingItems(to: menu)
         menu.addItem(.separator())
 
         menu.addItem(header("Source"))
@@ -772,5 +798,165 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             showHost()
         }
         updatePaused()
+    }
+}
+
+// MARK: - Analysis takes (recording for project desk)
+
+extension AppDelegate {
+    static let recordShortcut = "⌃⌥⌘R"
+
+    private func setUpRecording() {
+        recordBadge = NSTextField(labelWithString: "")
+        recordBadge.font = .monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+        recordBadge.textColor = .white
+        recordBadge.alignment = .center
+        recordBadge.wantsLayer = true
+        recordBadge.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.9).cgColor
+        recordBadge.layer?.cornerRadius = 4
+        recordBadge.isHidden = true
+        recordBadge.autoresizingMask = [.maxXMargin, .minYMargin]
+        meterView.addSubview(recordBadge)
+
+        recorder.onFinished = { [weak self] result, reason in self?.takeFinished(result, reason) }
+        hotKey = HotKey.controlOptionCommand("R") { [weak self] in
+            self?.toggleRecording()
+        }
+        if hotKey == nil { NSLog("audio_monitor: \(Self.recordShortcut) is taken by another app") }
+
+        // AM_AUTORECORD=seconds → record one take after 1 s, print the result and quit (development).
+        if let value = ProcessInfo.processInfo.environment["AM_AUTORECORD"], let seconds = Double(value) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self else { return }
+                self.toggleRecording()
+                DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { self.toggleRecording() }
+            }
+        }
+    }
+
+    private var canRecord: Bool { capture.isCapturing || testSignalTimer != nil }
+
+    private var capturedSampleRate: Double { testSignalTimer != nil ? 48_000 : capture.sampleRate }
+
+    @objc private func toggleRecording() {
+        if recorder.isRecording {
+            recorder.stop(.user)
+            return
+        }
+        guard canRecord else {
+            lastTakeMessage = "Not recording: no audio source (\(capture.status))"
+            showBadge(lastTakeMessage!, flash: true)
+            return
+        }
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
+        do {
+            try recorder.start(inbox: inboxFolder, sampleRate: capturedSampleRate,
+                               source: source == .ableton ? "ableton" : "system", appVersion: version)
+        } catch {
+            lastTakeMessage = "Take failed: \(error)"
+            showBadge("Take failed", flash: true)
+            return
+        }
+        updateRecordingIndicator()
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.updateRecordingIndicator() }
+        RunLoop.main.add(timer, forMode: .common)
+        recordTimer = timer
+    }
+
+    private func takeFinished(_ result: Result<TakeRecorder.Take, TakeRecorder.Failure>,
+                              _ reason: TakeRecorder.StopReason) {
+        recordTimer?.invalidate()
+        recordTimer = nil
+        switch result {
+        case .success(let take):
+            var message = "Saved \(take.name).wav (\(Self.clock(take.duration)))"
+            if take.droppedFrames > 0 { message += ", \(take.droppedFrames) frames dropped" }
+            switch reason {
+            case .maxDuration: message += ", stopped at the 30-minute limit"
+            case .sourceRestarted: message += ", stopped because the audio source restarted"
+            case .user: break
+            }
+            lastTakeMessage = message
+            showBadge("Saved", flash: true)
+        case .failure(let error):
+            lastTakeMessage = "Take failed: \(error)"
+            showBadge("Take failed", flash: true)
+        }
+        updateRecordingIndicator()
+        if ProcessInfo.processInfo.environment["AM_AUTORECORD"] != nil {
+            print(lastTakeMessage ?? "")
+            NSApp.terminate(nil)
+        }
+    }
+
+    private func updateRecordingIndicator() {
+        let recording = recorder.isRecording
+        statusItem.button?.image = NSImage(systemSymbolName: recording ? "record.circle.fill" : "waveform",
+                                           accessibilityDescription: recording ? "audio_monitor (recording)" : "audio_monitor")
+        statusItem.button?.contentTintColor = recording ? .systemRed : nil
+        if recording, let started = recorder.startedAt {
+            showBadge("● " + Self.clock(Date().timeIntervalSince(started)), flash: false)
+        }
+    }
+
+    /// The badge sits in the top-left corner of the meter, so it is visible in the bar.
+    private func showBadge(_ text: String, flash: Bool) {
+        recordBadge.stringValue = text
+        recordBadge.sizeToFit()
+        let size = NSSize(width: recordBadge.frame.width + 8, height: 14)
+        recordBadge.frame = NSRect(x: 4, y: meterView.bounds.height - size.height - 4, width: size.width, height: size.height)
+        recordBadge.isHidden = false
+        guard flash else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard let self, !self.recorder.isRecording else { return }
+            self.recordBadge.isHidden = true
+        }
+    }
+
+    static func clock(_ seconds: Double) -> String {
+        let s = max(0, Int(seconds))
+        return String(format: "%d:%02d", s / 60, s % 60)
+    }
+
+    private func addRecordingItems(to menu: NSMenu) {
+        let title: String
+        if recorder.isRecording, let started = recorder.startedAt {
+            title = "Stop Recording (\(Self.clock(Date().timeIntervalSince(started))))"
+        } else {
+            title = "Record Analysis Take"
+        }
+        let record = item("\(title)   \(Self.recordShortcut)", #selector(toggleRecording), nil)
+        record.isEnabled = recorder.isRecording || canRecord
+        menu.addItem(record)
+        if let lastTakeMessage {
+            let last = NSMenuItem(title: lastTakeMessage, action: nil, keyEquivalent: "")
+            last.isEnabled = false
+            menu.addItem(last)
+        }
+        let inboxMenu = NSMenu()
+        let path = NSMenuItem(title: (inboxFolder.path as NSString).abbreviatingWithTildeInPath, action: nil, keyEquivalent: "")
+        path.isEnabled = false
+        inboxMenu.addItem(path)
+        inboxMenu.addItem(item("Show in Finder", #selector(showInbox(_:)), nil))
+        let choose = item("Choose Folder…", #selector(chooseInbox(_:)), nil)
+        choose.isEnabled = !recorder.isRecording
+        inboxMenu.addItem(choose)
+        menu.addItem(submenu("Takes Inbox", inboxMenu))
+    }
+
+    @objc private func showInbox(_ sender: NSMenuItem) {
+        try? FileManager.default.createDirectory(at: inboxFolder, withIntermediateDirectories: true)
+        NSWorkspace.shared.activateFileViewerSelecting([inboxFolder])
+    }
+
+    @objc private func chooseInbox(_ sender: NSMenuItem) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = inboxFolder
+        panel.prompt = "Use as Inbox"
+        NSApp.activate()
+        if panel.runModal() == .OK, let url = panel.url { inboxFolder = url }
     }
 }

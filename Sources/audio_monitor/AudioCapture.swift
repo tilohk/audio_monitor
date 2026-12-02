@@ -21,6 +21,7 @@ final class AudioCapture {
 
     let ring: RingBuffer
     let loudness: LoudnessMeter
+    let recorder: TakeRecorder
     var source: CaptureSource = .ableton
     private(set) var sampleRate: Double = 48_000
     private(set) var status = "Idle"
@@ -37,10 +38,14 @@ final class AudioCapture {
     private var listenersInstalled = false
     private let ioBufferFrames: UInt32 = 256 // ~5 ms at 48 kHz
 
-    init(ring: RingBuffer, loudness: LoudnessMeter) {
+    init(ring: RingBuffer, loudness: LoudnessMeter, recorder: TakeRecorder) {
         self.ring = ring
         self.loudness = loudness
+        self.recorder = recorder
     }
+
+    /// True while the IO proc is running (audio is arriving or can arrive).
+    var isCapturing: Bool { ioProcID != nil }
 
     deinit { stop() }
 
@@ -133,7 +138,7 @@ final class AudioCapture {
 
         loudness.configure(sampleRate: sampleRate) // IO proc not running yet → safe
 
-        let ring = self.ring, loudness = self.loudness
+        let ring = self.ring, loudness = self.loudness, recorder = self.recorder
         unowned(unsafe) let owner = self // outlives the IO proc (stop() runs before deinit)
         var procID: AudioDeviceIOProcID?
         try check(AudioDeviceCreateIOProcIDWithBlock(&procID, agg, nil) { _, input, _, _, _ in
@@ -144,6 +149,7 @@ final class AudioCapture {
             guard let stereo = StereoInput(abl) else { return }
             ring.write(stereo)
             loudness.process(stereo)
+            recorder.process(stereo)
         }, "Creating IO proc")
         ioProcID = procID
         try check(AudioDeviceStart(agg, procID), "Starting capture")
